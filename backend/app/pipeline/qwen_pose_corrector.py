@@ -27,22 +27,12 @@ except ImportError:
     HAS_MEDIAPIPE = False
     mp = None
 
-# YOLO Imports
-try:
-    from ultralytics import YOLO
-    HAS_YOLO = True
-except ImportError:
-    HAS_YOLO = False
-    YOLO = None
+# YOLO Imports (lazy-loaded in _init_yolo when needed)
+HAS_YOLO = False
+YOLO = None
 
-# Diffusers / PyTorch Imports
-try:
-    import torch
-    from diffusers import DiffusionPipeline
-    from diffusers.utils import load_image
-    HAS_DIFFUSERS = True
-except ImportError:
-    HAS_DIFFUSERS = False
+# Diffusers / PyTorch Imports (lazy-loaded in _init_local_diffusers when needed)
+HAS_DIFFUSERS = False
 
 # HuggingFace Hub Imports
 try:
@@ -196,10 +186,13 @@ class YoloMediaPipePoseTracker:
     def _init_yolo(self):
         """Initializes YOLO Pose Model."""
         self.yolo_model = None
-        if HAS_YOLO and os.path.exists(self.yolo_weights_path):
+        if os.path.exists(self.yolo_weights_path):
             try:
-                self.yolo_model = YOLO(self.yolo_weights_path)
+                from ultralytics import YOLO as _YOLO
+                self.yolo_model = _YOLO(self.yolo_weights_path)
                 print(f"[YOLO] Loaded YOLO Pose Model: {self.yolo_weights_path}")
+            except ImportError:
+                pass
             except Exception as e:
                 print(f"[YOLO] Warning initializing YOLO model: {e}")
 
@@ -269,6 +262,7 @@ class YoloMediaPipePoseTracker:
         # 2. MediaPipe Pose Extraction
         mp_lms_3d = np.zeros((33, 3), dtype=np.float32)
         mp_lms_2d = np.zeros((33, 2), dtype=np.float32)
+        mp_visibility = np.zeros((33,), dtype=np.float32)
         landmarks_detected = False
 
         if HAS_MEDIAPIPE:
@@ -279,6 +273,7 @@ class YoloMediaPipePoseTracker:
                     if res.pose_landmarks and len(res.pose_landmarks) > 0:
                         lms = res.pose_landmarks[0]
                         mp_lms_2d = np.array([[lm.x * w, lm.y * h] for lm in lms], dtype=np.float32)
+                        mp_visibility = np.array([getattr(lm, "visibility", 1.0) or 0.0 for lm in lms], dtype=np.float32)
                         if res.pose_world_landmarks and len(res.pose_world_landmarks) > 0:
                             mp_lms_3d = np.array([[lm.x, lm.y, lm.z] for lm in res.pose_world_landmarks[0]], dtype=np.float32)
                         else:
@@ -294,6 +289,7 @@ class YoloMediaPipePoseTracker:
                         lms = res.pose_landmarks.landmark
                         mp_lms_2d = np.array([[lm.x * w, lm.y * h] for lm in lms], dtype=np.float32)
                         mp_lms_3d = np.array([[lm.x, lm.y, lm.z] for lm in lms], dtype=np.float32)
+                        mp_visibility = np.array([getattr(lm, "visibility", 1.0) or 0.0 for lm in lms], dtype=np.float32)
                         landmarks_detected = True
                 except Exception as e:
                     print(f"[MediaPipe Legacy] Detection error: {e}")
@@ -301,18 +297,13 @@ class YoloMediaPipePoseTracker:
         # Fallback from YOLO keypoints if MediaPipe missed
         if not landmarks_detected and yolo_kpts[:, :2].any():
             # Map YOLO keypoints (17) to approximate MediaPipe landmarks
-            mp_lms_2d[11] = yolo_kpts[5][:2]  # L shoulder
-            mp_lms_2d[12] = yolo_kpts[6][:2]  # R shoulder
-            mp_lms_2d[13] = yolo_kpts[7][:2]  # L elbow
-            mp_lms_2d[14] = yolo_kpts[8][:2]  # R elbow
-            mp_lms_2d[15] = yolo_kpts[9][:2]  # L wrist
-            mp_lms_2d[16] = yolo_kpts[10][:2] # R wrist
-            mp_lms_2d[23] = yolo_kpts[11][:2] # L hip
-            mp_lms_2d[24] = yolo_kpts[12][:2] # R hip
-            mp_lms_2d[25] = yolo_kpts[13][:2] # L knee
-            mp_lms_2d[26] = yolo_kpts[14][:2] # R knee
-            mp_lms_2d[27] = yolo_kpts[15][:2] # L ankle
-            mp_lms_2d[28] = yolo_kpts[16][:2] # R ankle
+            yolo_to_mp = {
+                5: 11, 6: 12, 7: 13, 8: 14, 9: 15, 10: 16,
+                11: 23, 12: 24, 13: 25, 14: 26, 15: 27, 16: 28
+            }
+            for y_idx, mp_idx in yolo_to_mp.items():
+                mp_lms_2d[mp_idx] = yolo_kpts[y_idx][:2]
+                mp_visibility[mp_idx] = float(yolo_kpts[y_idx][2]) if yolo_kpts.shape[1] > 2 else yolo_confidence
 
             mp_lms_3d = np.pad(mp_lms_2d / max(w, h), ((0, 0), (0, 1)), mode='constant')
             landmarks_detected = True
@@ -323,6 +314,7 @@ class YoloMediaPipePoseTracker:
             "yolo_confidence": yolo_confidence,
             "mp_landmarks_3d": mp_lms_3d,
             "mp_landmarks_2d": mp_lms_2d,
+            "mp_visibility": mp_visibility,
             "landmarks_detected": landmarks_detected,
             "frame_size": (w, h)
         }
@@ -360,14 +352,31 @@ class KinematicDeviationAnalyzer:
         current_lms_3d: np.ndarray,
         target_pose_name: str = "kathak_hastak",
         target_lms_3d: Optional[np.ndarray] = None,
-        custom_target_angles: Optional[Dict[str, float]] = None
+        custom_target_angles: Optional[Dict[str, float]] = None,
+        current_visibility: Optional[np.ndarray] = None,
+        min_confidence: float = 0.25,
     ) -> Dict[str, Any]:
         """
         Analyzes 3D pose joint angles, computes angular deviations from the target dance standard,
+        skips undetected/occluded joints so they are never falsely scored as errors,
         and synthesizes a surgical prompt for Qwen Image-to-Image editing.
         """
         current_angles: Dict[str, float] = {}
+        uncertain_joints: List[str] = []
         for j_name, (p1, p2, p3) in cls.JOINT_DEFINITIONS.items():
+            pts_zero = (
+                np.allclose(current_lms_3d[p1], 0.0)
+                or np.allclose(current_lms_3d[p2], 0.0)
+                or np.allclose(current_lms_3d[p3], 0.0)
+            )
+            low_vis = (
+                current_visibility is not None
+                and len(current_visibility) > max(p1, p2, p3)
+                and float(np.mean([current_visibility[p1], current_visibility[p2], current_visibility[p3]])) < min_confidence
+            )
+            if pts_zero or low_vis:
+                uncertain_joints.append(j_name)
+                continue
             angle = cls._calculate_angle(current_lms_3d[p1], current_lms_3d[p2], current_lms_3d[p3])
             current_angles[j_name] = round(angle, 1)
 
@@ -378,8 +387,9 @@ class KinematicDeviationAnalyzer:
         # If a reference master dancer image was provided, extract its exact angles
         if target_lms_3d is not None and len(target_lms_3d) >= 29:
             for j_name, (p1, p2, p3) in cls.JOINT_DEFINITIONS.items():
-                ref_angle = cls._calculate_angle(target_lms_3d[p1], target_lms_3d[p2], target_lms_3d[p3])
-                ref_targets[j_name] = round(ref_angle, 1)
+                if not (np.allclose(target_lms_3d[p1], 0.0) or np.allclose(target_lms_3d[p2], 0.0) or np.allclose(target_lms_3d[p3], 0.0)):
+                    ref_angle = cls._calculate_angle(target_lms_3d[p1], target_lms_3d[p2], target_lms_3d[p3])
+                    ref_targets[j_name] = round(ref_angle, 1)
 
         # Override with custom target angles if passed
         if custom_target_angles:
@@ -409,13 +419,22 @@ class KinematicDeviationAnalyzer:
                 coaching_cues.append(action)
                 prompt_corrections.append(prompt_desc)
 
-        # Compute overall pose accuracy score (0 - 100%)
-        avg_error = total_error / max(len(current_angles), 1)
-        accuracy_score = max(0.0, min(100.0, 100.0 - (avg_error * 1.5)))
+        # Compute overall pose accuracy score (0 - 100%) only over detected joints
+        if current_angles:
+            avg_error = total_error / len(current_angles)
+            accuracy_score = max(0.0, min(100.0, 100.0 - (avg_error * 1.5)))
+        else:
+            accuracy_score = 0.0
 
         # Construct surgical Qwen prompt
         pose_style_desc = standard["prompt_style"]
-        if not prompt_corrections:
+        if not current_angles:
+            qwen_prompt = (
+                f"Keep the dancer's face, costume, jewelry, skin tone, and stage background identical. "
+                f"Ensure full-body posture matches {pose_style_desc}."
+            )
+            coaching_cues.append("Pose landmarks could not be confidently detected in this frame; ensure full body visibility.")
+        elif not prompt_corrections:
             qwen_prompt = (
                 f"Keep the dancer's face, costume, jewelry, skin tone, and stage background identical. "
                 f"Refine the dancer's posture into a flawless {pose_style_desc}, "
@@ -436,6 +455,7 @@ class KinematicDeviationAnalyzer:
             "current_angles": current_angles,
             "target_angles": ref_targets,
             "deviations": deviations,
+            "uncertain_joints": uncertain_joints,
             "coaching_cues": coaching_cues,
             "qwen_prompt": qwen_prompt,
             "accuracy_score": round(accuracy_score, 1),
@@ -465,7 +485,7 @@ class QwenImageToImageEngine:
         self.local_pipe = None
         self.client = None
 
-        if use_local_diffusers and HAS_DIFFUSERS:
+        if use_local_diffusers:
             self._init_local_diffusers()
 
         if self.local_pipe is None and HAS_HF_HUB:
@@ -474,6 +494,8 @@ class QwenImageToImageEngine:
     def _init_local_diffusers(self):
         """Initializes local PyTorch DiffusionPipeline for GPU execution."""
         try:
+            import torch
+            from diffusers import DiffusionPipeline
             device = "cuda" if (torch.cuda.is_available()) else "cpu"
             print(f"[Qwen] Loading local DiffusionPipeline for model: {self.model_id} on {device}...")
             dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
@@ -756,10 +778,14 @@ class QwenPoseCorrectorEngine:
                 if pt1[0] > 0 and pt1[1] > 0 and pt2[0] > 0 and pt2[1] > 0:
                     cv2.line(vis_frame, pt1, pt2, (0, 230, 255), 2)
 
-        # Draw Joint Circles and Deviation Labels with Color Coding:
-        # Green = Perfect (< 12° deviation)
-        # Yellow = Minor Error (12° - 25° deviation)
-        # Red = Major / Critical Error (> 25° deviation)
+        # Draw Joint Circles and Deviation Labels using 5-Level Biomechanical Severity Palette:
+        # L0 EXCELLENT (Green) | L1 MINOR (Light Green) | L2 MODERATE (Yellow/Orange)
+        # L3 SEVERE (Orange-Red) | L4 CRITICAL (Red)
+        from app.pipeline.severity_classifier import SeverityClassifier, SEVERITY_METADATA, SeverityLevel
+
+        sev_classifier = SeverityClassifier(genre=analysis.get("pose_standard_name", "kathak"))
+        mp_vis = pose_data.get("mp_visibility", None)
+
         joint_map = {
             "left_elbow": 13,
             "right_elbow": 14,
@@ -776,19 +802,15 @@ class QwenPoseCorrectorEngine:
                 pt = (int(lms_2d[idx][0]), int(lms_2d[idx][1]))
                 if pt[0] > 0 and pt[1] > 0:
                     diff = abs(deviations.get(j_name, 0.0))
-                    # Color coding in BGR:
-                    # Green: (50, 220, 100) - Perfect
-                    # Yellow: (0, 215, 255) - Minor Error
-                    # Red: (30, 40, 245) - Major / Critical Error
-                    if diff <= 12.0:
-                        color = (50, 220, 100)
-                        status_label = "PERFECT"
-                    elif diff <= 25.0:
-                        color = (0, 215, 255)
-                        status_label = "MINOR"
-                    else:
-                        color = (30, 40, 245)
-                        status_label = "CRITICAL"
+                    j_conf = float(mp_vis[idx]) if (mp_vis is not None and idx < len(mp_vis)) else 1.0
+                    assessment = sev_classifier.classify_joint(
+                        joint_name=j_name,
+                        angular_deviation_deg=diff,
+                        detection_confidence=j_conf,
+                        use_temporal_smoothing=False,
+                    )
+                    color = assessment.color_bgr
+                    status_label = assessment.severity_label
 
                     # Outer glow ring
                     cv2.circle(vis_frame, pt, 11, (255, 255, 255), 1)
@@ -797,8 +819,8 @@ class QwenPoseCorrectorEngine:
                     # Inner white dot
                     cv2.circle(vis_frame, pt, 3, (255, 255, 255), -1)
 
-                    # Text label for deviated joints
-                    if diff > 12.0:
+                    # Text label for deviated joints (Level >= 1)
+                    if assessment.severity_level >= SeverityLevel.MINOR:
                         cur_deg = analysis["current_angles"].get(j_name, 0)
                         tgt_deg = analysis["target_angles"].get(j_name, 0)
                         tag = f"{cur_deg:.0f}->{tgt_deg:.0f} ({status_label})"
@@ -806,22 +828,27 @@ class QwenPoseCorrectorEngine:
                         cv2.putText(vis_frame, tag, (pt[0] + 10, pt[1] - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
 
         # Top banner on overlay
-        cv2.rectangle(vis_frame, (0, 0), (w, 52), (15, 18, 28), -1)
+        cv2.rectangle(vis_frame, (0, 0), (w, 54), (15, 18, 28), -1)
         score = analysis.get("accuracy_score", 0.0)
         pose_name = analysis.get("pose_standard_name", "Pose")
         header_text = f"{title_prefix}: {pose_name} | ACCURACY: {score:.1f}%"
-        cv2.putText(vis_frame, header_text, (15, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 230, 255), 2, cv2.LINE_AA)
+        cv2.putText(vis_frame, header_text, (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 230, 255), 2, cv2.LINE_AA)
 
-        # Legend indicator for color codes: Green (Perfect) | Yellow (Minor) | Red (Critical)
+        # 5-level severity legend
+        legend_items = [
+            (SeverityLevel.EXCELLENT, "L0:Excl"),
+            (SeverityLevel.MINOR, "L1:Min"),
+            (SeverityLevel.MODERATE, "L2:Mod"),
+            (SeverityLevel.SEVERE, "L3:Sev"),
+            (SeverityLevel.CRITICAL, "L4:Crit"),
+        ]
         legend_y = 44
-        cv2.circle(vis_frame, (20, legend_y), 5, (50, 220, 100), -1)
-        cv2.putText(vis_frame, "Perfect (<12deg)", (30, legend_y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 220, 200), 1, cv2.LINE_AA)
-
-        cv2.circle(vis_frame, (140, legend_y), 5, (0, 215, 255), -1)
-        cv2.putText(vis_frame, "Minor (12-25deg)", (150, legend_y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 220, 200), 1, cv2.LINE_AA)
-
-        cv2.circle(vis_frame, (260, legend_y), 5, (30, 40, 245), -1)
-        cv2.putText(vis_frame, "Critical (>25deg)", (270, legend_y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 220, 200), 1, cv2.LINE_AA)
+        lx = 18
+        for lvl, short_lbl in legend_items:
+            bgr = SEVERITY_METADATA[lvl]["color_bgr"]
+            cv2.circle(vis_frame, (lx, legend_y), 4, bgr, -1)
+            cv2.putText(vis_frame, short_lbl, (lx + 8, legend_y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (220, 225, 235), 1, cv2.LINE_AA)
+            lx += 82
 
         rgb_vis = cv2.cvtColor(vis_frame, cv2.COLOR_BGR2RGB)
         return Image.fromarray(rgb_vis)

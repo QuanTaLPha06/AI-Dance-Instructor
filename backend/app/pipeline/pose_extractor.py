@@ -12,7 +12,15 @@ from typing import Tuple, List, Optional
 
 class PoseExtractor:
     def __init__(self, model_path: Optional[str] = None):
-        self.model_path = model_path or r"d:\aidance\pose_landmarker_lite.task"
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        root_dir = os.path.abspath(os.path.join(base_dir, ".."))
+        candidates = [
+            model_path,
+            os.path.join(base_dir, "models", "pose_landmarker_lite.task"),
+            os.path.join(root_dir, "frontend", "public", "models", "pose_landmarker_lite.task"),
+            os.path.join(root_dir, "pose_landmarker_lite.task"),
+        ]
+        self.model_path = next((p for p in candidates if p and os.path.exists(p)), candidates[1])
         self._init_mediapipe_landmarker()
 
     def _init_mediapipe_landmarker(self):
@@ -30,8 +38,8 @@ class PoseExtractor:
             )
             self.landmarker = PoseLandmarker.create_from_options(options)
             self.use_tasks_api = True
-        else:
-            # Fallback to legacy MP Pose solutions if task file missing
+        elif hasattr(mp, "solutions"):
+            # Fallback to legacy MP Pose solutions if available
             self.mp_pose = mp.solutions.pose
             self.pose = self.mp_pose.Pose(
                 static_image_mode=False,
@@ -41,6 +49,8 @@ class PoseExtractor:
                 min_tracking_confidence=0.5
             )
             self.use_tasks_api = False
+        else:
+            raise FileNotFoundError(f"MediaPipe pose task model not found at {self.model_path}")
 
     def process_video(self, video_path: str) -> Tuple[np.ndarray, float, int]:
         """

@@ -1,50 +1,62 @@
 @import "tailwindcss";
 
+@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700;800;900&family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
 :root {
-  --background: #0d0206;
-  --foreground: #fdf8eb;
+  --background: #090204;
+  --foreground: #fef7ee;
   --gold-primary: #d4af37;
   --gold-light: #fef08a;
   --gold-dark: #8c6d1f;
-  --maroon-velvet: #1f040d;
-  --maroon-rich: #2e0815;
-  --maroon-crimson: #7c142b;
+  --maroon-velvet: #19030a;
+  --maroon-rich: #270612;
+  --maroon-crimson: #6d1025;
   --emerald-kathak: #10b981;
   --amber-kathak: #f59e0b;
   --ruby-error: #ef4444;
 }
 
 body {
-  background: radial-gradient(circle at 50% 0%, #360715 0%, #17030a 55%, #0b0105 100%);
+  background: radial-gradient(ellipse 80% 60% at 50% -10%, #3a0616 0%, #150209 50%, #070104 100%);
   color: var(--foreground);
-  font-family: var(--font-outfit, system-ui, -apple-system, sans-serif);
+  font-family: 'Outfit', system-ui, -apple-system, sans-serif;
   min-height: 100vh;
   overflow-x: hidden;
 }
 
 h1, h2, h3, .font-cinzel {
-  font-family: var(--font-cinzel, 'Cinzel', serif);
+  font-family: 'Cinzel', serif;
+  letter-spacing: 0.02em;
 }
 
-/* Indian Classical Kathak Glass Panels */
+.font-mono {
+  font-family: 'JetBrains Mono', monospace;
+}
+
+/* Indian Classical Kathak Glass Panels - Refined with subtle inner glow */
 .kathak-glass {
-  background: rgba(38, 7, 18, 0.75);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(212, 175, 55, 0.28);
-  box-shadow: 0 10px 35px -5px rgba(0, 0, 0, 0.65), 0 0 20px rgba(212, 175, 55, 0.08);
+  background: linear-gradient(135deg, rgba(38, 7, 18, 0.72) 0%, rgba(20, 3, 9, 0.85) 100%);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(212, 175, 55, 0.22);
+  box-shadow: 0 16px 40px -10px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(255, 235, 170, 0.12);
 }
 
 .kathak-card {
-  background: rgba(48, 10, 24, 0.68);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(212, 175, 55, 0.22);
+  background: linear-gradient(135deg, rgba(46, 9, 22, 0.65) 0%, rgba(26, 4, 12, 0.75) 100%);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(212, 175, 55, 0.18);
+  box-shadow: 0 8px 24px -6px rgba(0, 0, 0, 0.5);
+}
+
+.kathak-card:hover {
+  border-color: rgba(212, 175, 55, 0.35);
 }
 
 /* Gold Gradient Accents */
 .text-gold-gradient {
-  background: linear-gradient(135deg, #fff7d6 0%, #e5c158 40%, #d4af37 70%, #b38728 100%);
+  background: linear-gradient(135deg, #fffbee 0%, #f3d47a 35%, #d4af37 65%, #a87920 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
 }
@@ -55,19 +67,23 @@ h1, h2, h3, .font-cinzel {
   -webkit-text-fill-color: transparent;
 }
 
-/* Ornate Gold Buttons */
+/* Ornate Gold Buttons - Tactile & Vibrant */
 .kathak-btn-gold {
-  background: linear-gradient(135deg, #e5c158 0%, #d4af37 40%, #b45309 100%);
-  color: #1a0409;
+  background: linear-gradient(135deg, #f0cf68 0%, #d4af37 45%, #b45309 100%);
+  color: #140207;
   font-weight: 700;
-  transition: all 0.3s ease;
-  box-shadow: 0 4px 20px rgba(212, 175, 55, 0.35);
-  border: 1px solid rgba(255, 240, 160, 0.45);
+  transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow: 0 4px 20px rgba(212, 175, 55, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  border: 1px solid rgba(255, 240, 160, 0.5);
 }
 
 .kathak-btn-gold:hover {
   transform: translateY(-2px);
-  box-shadow: 0 6px 28px rgba(245, 158, 11, 0.55);
+  box-shadow: 0 8px 30px rgba(245, 158, 11, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+.kathak-btn-gold:active {
+  transform: translateY(0);
 }
 
 /* Ornate Kathak Frame Borders */

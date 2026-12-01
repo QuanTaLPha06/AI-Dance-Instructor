@@ -28,6 +28,10 @@ from app.pipeline.scoring_engine import DanceScoringEngine
 from app.pipeline.beat_tracker import extract_musical_beats
 from app.pipeline.profile_cache import ProfileCacheManager
 from app.pipeline.quality_gate import pose_quality_report
+from app.pipeline.reference_analyzer import ReferenceAnalyzer
+from app.pipeline.reference_profile_builder import ReferenceProfileBuilder
+from app.pipeline.reference_validator import ReferenceValidator
+from app.pipeline.video_preprocessor import VideoValidationError
 
 # Import Qwen Pose Corrector Engine
 try:
@@ -43,18 +47,52 @@ except ImportError:
     KinematicDeviationAnalyzer = None
     DancePoseStandards = None
 
+from contextlib import asynccontextmanager
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from app.infra.secure_routes import router as secure_router
+from app.infra.two_stage_routes import router as two_stage_router
+from app.core.config import get_settings, redact_sensitive
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    get_settings.cache_clear()
+    get_settings().validate_production_secrets()
+    yield
+
+
 app = FastAPI(
     title="AiDance Instructor Core API",
     description="Accuracy Core API: 3D Pose Extraction, Spatial Procrustes Normalization, Joint Kinematics, Soft-DTW Temporal Alignment, Beat Alignment Scoring & Qwen Visual Pose Correction",
-    version="2.0.0"
+    version="2.0.0",
+    lifespan=_lifespan,
 )
 
-# CORS middleware for Next.js client
+# Mount Hardened Production API Router (/api/v1/secure/*)
+app.include_router(secure_router)
+app.include_router(two_stage_router)
+
+
+@app.exception_handler(Exception)
+async def global_structured_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={
+            "status": "error",
+            "error_type": type(exc).__name__,
+            "detail": redact_sensitive(str(exc)),
+        },
+    )
+
+# CORS middleware for Next.js client (configured via AIDANCE_CORS_ORIGINS)
+_cors_env = os.getenv("AIDANCE_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+_cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -162,6 +200,70 @@ def get_profile_details(profile_id: str):
 
 
 # ==============================================================================
+# 1B. STAGE 1 REFERENCE VIDEO INGESTION SERVICE (Two-Stage Architecture)
+# ==============================================================================
+
+@app.post("/api/v1/reference/ingest")
+async def ingest_reference_video(
+    video: UploadFile = File(...),
+    dancer_name: str = Form("Instructor"),
+    genre: str = Form("kathak"),
+    notes: str = Form(""),
+    profile_id: Optional[str] = Form(None)
+):
+    """
+    Stage 1 Reference Video Ingestion Service:
+    Validates file signature, codecs, dimensions, duration (<= 30s), streams normalized frames
+    through YOLO + MediaPipe, segments choreography, extracts beats & velocity peaks,
+    and outputs a validated REFERENCE_READY profile.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        suffix = os.path.splitext(video.filename or "reference.mp4")[1] or ".mp4"
+        ref_path = os.path.join(tmpdir, f"ingest_ref{suffix}")
+        with open(ref_path, "wb") as f_out:
+            shutil.copyfileobj(video.file, f_out)
+
+        try:
+            analyzer = ReferenceAnalyzer()
+            result = analyzer.analyze_and_build(
+                video_path=ref_path,
+                dancer_name=dancer_name,
+                genre=genre,
+                notes=notes,
+                profile_id=profile_id
+            )
+            return result.model_dump()
+        except VideoValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Reference ingestion failed: {str(exc)}")
+
+
+@app.get("/api/v1/reference/{profile_id}")
+def get_reference_profile(profile_id: str):
+    """Loads metadata for a Stage 1 REFERENCE_READY profile."""
+    builder = ReferenceProfileBuilder()
+    try:
+        metadata, _ = builder.load_profile(profile_id)
+        return metadata.model_dump()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Reference profile '{profile_id}' not found.")
+
+
+@app.get("/api/v1/reference/{profile_id}/validate")
+def validate_reference_profile(profile_id: str):
+    """Validates schema version, checksum, and binary pose tensor integrity."""
+    builder = ReferenceProfileBuilder()
+    meta_path = builder.storage_dir / f"{profile_id}_metadata.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail=f"Reference profile '{profile_id}' not found.")
+    validator = ReferenceValidator()
+    return validator.validate_profile_files(meta_path).model_dump()
+
+
+# ==============================================================================
 # 2. ASYNC ATTEMPT EVALUATION & PROGRESS TRACKING (Nitrya-AI Workflow)
 # ==============================================================================
 
@@ -265,8 +367,13 @@ def _run_async_attempt_analysis(
             "status": "failed",
             "stage": "error",
             "pct": 0,
-            "error": str(e)
+            "error": redact_sensitive(str(e))
         }
+    finally:
+        # Clean up temporary upload directory created by create_attempt_job
+        tmp_parent = os.path.dirname(att_video_path)
+        if tmp_parent and os.path.isdir(tmp_parent):
+            shutil.rmtree(tmp_parent, ignore_errors=True)
 
 
 @app.post("/api/v1/attempts")
@@ -425,12 +532,15 @@ async def generate_visual_pose_correction(
                 ref_arr = np.frombuffer(ref_bytes, np.uint8)
                 target_ref_bgr = cv2.imdecode(ref_arr, cv2.IMREAD_COLOR)
 
-        # 3. Instantiate engine with requested token/GPU mode
+        # 3. Reuse cached engine (or instantiate if custom token/GPU requested)
         token_to_use = hf_token or os.environ.get("HF_TOKEN", "")
-        corrector = QwenPoseCorrectorEngine(
-            hf_token=token_to_use,
-            use_local_diffusers=use_local_gpu
-        )
+        if not token_to_use and not use_local_gpu:
+            corrector = get_qwen_corrector()
+        else:
+            corrector = QwenPoseCorrectorEngine(
+                hf_token=token_to_use,
+                use_local_diffusers=use_local_gpu
+            )
 
         # 4. Run Multimodal Pipeline (YOLO + MediaPipe + Qwen)
         results = corrector.analyze_and_correct_frame(
@@ -505,7 +615,8 @@ async def generate_video_pose_correction(
             shutil.copyfileobj(video_file.file, f_out)
 
         # Handle optional reference video (e.g. Instagram Reel / YouTube Short)
-        ref_cap = None
+        # Extract reference 3D landmarks & 50D biomechanical features for DTW temporal alignment
+        ref_lms_seq: List[np.ndarray] = []
         has_ref_video = False
         if reference_video is not None and reference_video.filename:
             ref_suffix = os.path.splitext(reference_video.filename)[1] or ".mp4"
@@ -515,131 +626,147 @@ async def generate_video_pose_correction(
             ref_cap = cv2.VideoCapture(ref_vid_path)
             if ref_cap.isOpened():
                 has_ref_video = True
+                ref_orig_fps = ref_cap.get(cv2.CAP_PROP_FPS) or 25.0
+                ref_step = max(1, int(ref_orig_fps / fps_sample)) if ref_orig_fps > fps_sample else 1
+                r_idx = 0
+                while ref_cap.isOpened() and len(ref_lms_seq) < max_frames:
+                    r_ret, r_frame = ref_cap.read()
+                    if not r_ret:
+                        break
+                    if r_idx % ref_step == 0:
+                        rh, rw = r_frame.shape[:2]
+                        r_resized = cv2.resize(r_frame, (480, max(2, int(rh * (480.0 / rw)))))
+                        r_pose = corrector.tracker.process_image(r_resized)
+                        ref_lms_seq.append(r_pose["mp_landmarks_3d"])
+                    r_idx += 1
+                ref_cap.release()
 
         cap = cv2.VideoCapture(input_vid_path)
         if not cap.isOpened():
-            if ref_cap:
-                ref_cap.release()
             raise HTTPException(status_code=400, detail="Could not decode video file.")
 
-        total_vid_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         orig_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-
         step = max(1, int(orig_fps / fps_sample)) if orig_fps > fps_sample else 1
 
-        frames_before_clean = []
-        frames_before_dots = []
-        frames_after_clean = []
-        frames_after_dots = []
-
-        all_errors = []
-        scores = []
-        all_cues = []
+        # Pass 1: Decode sampled student frames & extract poses for DTW temporal alignment
+        sampled_frames_bgr = []
+        sampled_pose_data = []
+        sampled_timestamps = []
 
         frame_idx = 0
-        processed_count = 0
-
         try:
-            while cap.isOpened() and processed_count < max_frames:
+            while cap.isOpened() and len(sampled_frames_bgr) < max_frames:
                 ret, frame = cap.read()
                 if not ret:
                     break
-
-                ref_frame = None
-                if has_ref_video and ref_cap and ref_cap.isOpened():
-                    r_ret, r_frame = ref_cap.read()
-                    if r_ret:
-                        ref_frame = r_frame
-
                 if frame_idx % step == 0:
                     h, w = frame.shape[:2]
                     target_w = 480
                     target_h = int(h * (target_w / w))
                     frame_resized = cv2.resize(frame, (target_w, target_h))
-
-                    # Process dancer frame
                     pose_data = corrector.tracker.process_image(frame_resized)
-
-                    # Extract reference frame 3D landmarks if reference reel was provided
-                    ref_3d_lms = None
-                    if ref_frame is not None:
-                        ref_resized = cv2.resize(ref_frame, (target_w, target_h))
-                        ref_pose_data = corrector.tracker.process_image(ref_resized)
-                        if ref_pose_data.get("landmarks_detected", False):
-                            ref_3d_lms = ref_pose_data["mp_landmarks_3d"]
-
-                    analysis = KinematicDeviationAnalyzer.analyze_pose(
-                        current_lms_3d=pose_data['mp_landmarks_3d'],
-                        target_pose_name=pose_preset,
-                        target_lms_3d=ref_3d_lms
-                    )
-                    scores.append(analysis.get("accuracy_score", 75.0))
-
-                    timestamp_sec = round(frame_idx / orig_fps, 2)
-                    for joint, diff in analysis.get("deviations", {}).items():
-                        if abs(diff) > 12.0:
-                            all_errors.append({
-                                "timestamp": f"{int(timestamp_sec//60):02d}:{timestamp_sec%60:04.1f}",
-                                "joint": joint.replace("_", " ").upper(),
-                                "measured_deg": round(analysis["current_angles"].get(joint, 0)),
-                                "target_deg": round(analysis["target_angles"].get(joint, 0)),
-                                "deviation": round(abs(diff)),
-                                "severity": "critical" if abs(diff) > 25 else "warning",
-                                "color_category": "red" if abs(diff) > 25 else "yellow",
-                                "description": f"At {timestamp_sec:.1f}s: {joint.replace('_', ' ').capitalize()} deviated by {round(abs(diff))}° from {'Instructor Reel' if has_ref_video else pose_preset} target."
-                            })
-
-                    if analysis.get("coaching_cues"):
-                        all_cues.extend(analysis["coaching_cues"])
-
-                    # Before Clean
-                    rgb_orig = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
-                    pil_before_clean = Image.fromarray(rgb_orig)
-
-                    # Before Dots (with color-coded circles)
-                    pil_before_dots = corrector.create_annotated_overlay(
-                        frame_resized, pose_data, analysis, title_prefix="BEFORE (STUDENT)"
-                    )
-
-                    # After Clean (with visual indication of changes)
-                    pil_after_clean, _ = corrector.qwen_engine.generate_corrected_image(
-                        input_image=pil_before_clean,
-                        prompt=analysis["qwen_prompt"],
-                        analysis_data=analysis
-                    )
-                    pil_after_clean = pil_after_clean.resize((target_w, target_h))
-
-                    # After Dots
-                    after_bgr = cv2.cvtColor(np.array(pil_after_clean), cv2.COLOR_RGB2BGR)
-                    corr_pose_data = corrector.tracker.process_image(after_bgr)
-                    if not corr_pose_data.get("landmarks_detected", False) or np.all(corr_pose_data["mp_landmarks_2d"] == 0):
-                        corr_pose_data = pose_data.copy()
-                        corr_pose_data["landmarks_detected"] = True
-
-                    corr_analysis = {
-                        "deviations": {k: 0.0 for k in analysis.get("deviations", {})},
-                        "current_angles": analysis.get("target_angles", {}),
-                        "target_angles": analysis.get("target_angles", {}),
-                        "accuracy_score": 98.4,
-                        "pose_standard_name": f"{analysis.get('pose_standard_name', 'Dance Routine')} (Master Form)"
-                    }
-                    pil_after_dots = corrector.create_annotated_overlay(
-                        after_bgr, corr_pose_data, corr_analysis, title_prefix="PERFECT TARGET"
-                    )
-                    pil_after_dots = pil_after_dots.resize((target_w, target_h))
-
-                    frames_before_clean.append(pil_before_clean)
-                    frames_before_dots.append(pil_before_dots)
-                    frames_after_clean.append(pil_after_clean)
-                    frames_after_dots.append(pil_after_dots)
-
-                    processed_count += 1
-
+                    sampled_frames_bgr.append(frame_resized)
+                    sampled_pose_data.append(pose_data)
+                    sampled_timestamps.append(round(frame_idx / orig_fps, 2))
                 frame_idx += 1
         finally:
             cap.release()
-            if ref_cap:
-                ref_cap.release()
+
+        # Temporal alignment mapping: student_idx -> aligned_ref_idx (Principle #1)
+        stu_to_ref_map: Dict[int, int] = {}
+        if has_ref_video and len(ref_lms_seq) > 0 and len(sampled_pose_data) > 0:
+            from app.pipeline.dtw_aligner import DTWAlignerEngine
+            from app.pipeline.kathak_ai_engine import KathakDataProcessor
+
+            ref_feats = KathakDataProcessor.extract_50d_features(np.asarray(ref_lms_seq, dtype=np.float32))
+            stu_feats = KathakDataProcessor.extract_50d_features(
+                np.asarray([p["mp_landmarks_3d"] for p in sampled_pose_data], dtype=np.float32)
+            )
+            _, warp_path, _ = DTWAlignerEngine.align_joint_trajectories(ref_feats, stu_feats)
+            for r_i, s_i in warp_path:
+                if s_i not in stu_to_ref_map:
+                    stu_to_ref_map[s_i] = r_i
+
+        frames_before_clean = []
+        frames_before_dots = []
+        frames_after_clean = []
+        frames_after_dots = []
+        all_errors = []
+        scores = []
+        all_cues = []
+
+        for s_idx, (frame_resized, pose_data, timestamp_sec) in enumerate(
+            zip(sampled_frames_bgr, sampled_pose_data, sampled_timestamps)
+        ):
+            target_h, target_w = frame_resized.shape[:2]
+            ref_3d_lms = None
+            if s_idx in stu_to_ref_map:
+                ref_3d_lms = ref_lms_seq[stu_to_ref_map[s_idx]]
+
+            analysis = KinematicDeviationAnalyzer.analyze_pose(
+                current_lms_3d=pose_data['mp_landmarks_3d'],
+                target_pose_name=pose_preset,
+                target_lms_3d=ref_3d_lms,
+                current_visibility=pose_data.get("mp_visibility"),
+            )
+            scores.append(analysis.get("accuracy_score", 0.0))
+
+            for joint, diff in analysis.get("deviations", {}).items():
+                if abs(diff) > 12.0:
+                    all_errors.append({
+                        "timestamp": f"{int(timestamp_sec//60):02d}:{timestamp_sec%60:04.1f}",
+                        "joint": joint.replace("_", " ").upper(),
+                        "measured_deg": round(analysis["current_angles"].get(joint, 0)),
+                        "target_deg": round(analysis["target_angles"].get(joint, 0)),
+                        "deviation": round(abs(diff)),
+                        "severity": "critical" if abs(diff) > 25 else "warning",
+                        "color_category": "red" if abs(diff) > 25 else "yellow",
+                        "description": f"At {timestamp_sec:.1f}s: {joint.replace('_', ' ').capitalize()} deviated by {round(abs(diff))}° from {'Instructor Reel (DTW-Aligned)' if has_ref_video else pose_preset} target."
+                    })
+
+            if analysis.get("coaching_cues"):
+                all_cues.extend(analysis["coaching_cues"])
+
+            # Before Clean
+            rgb_orig = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
+            pil_before_clean = Image.fromarray(rgb_orig)
+
+            # Before Dots (with color-coded circles)
+            pil_before_dots = corrector.create_annotated_overlay(
+                frame_resized, pose_data, analysis, title_prefix="BEFORE (STUDENT)"
+            )
+
+            # After Clean (with visual indication of changes)
+            pil_after_clean, _ = corrector.qwen_engine.generate_corrected_image(
+                input_image=pil_before_clean,
+                prompt=analysis["qwen_prompt"],
+                analysis_data=analysis
+            )
+            pil_after_clean = pil_after_clean.resize((target_w, target_h))
+
+            # After Dots
+            after_bgr = cv2.cvtColor(np.array(pil_after_clean), cv2.COLOR_RGB2BGR)
+            corr_pose_data = corrector.tracker.process_image(after_bgr)
+            if not corr_pose_data.get("landmarks_detected", False) or np.all(corr_pose_data["mp_landmarks_2d"] == 0):
+                corr_pose_data = pose_data.copy()
+                corr_pose_data["landmarks_detected"] = True
+
+            corr_analysis = {
+                "deviations": {k: 0.0 for k in analysis.get("deviations", {})},
+                "current_angles": analysis.get("target_angles", {}),
+                "target_angles": analysis.get("target_angles", {}),
+                "accuracy_score": 98.4,
+                "pose_standard_name": f"{analysis.get('pose_standard_name', 'Dance Routine')} (Master Form)"
+            }
+            pil_after_dots = corrector.create_annotated_overlay(
+                after_bgr, corr_pose_data, corr_analysis, title_prefix="PERFECT TARGET"
+            )
+            pil_after_dots = pil_after_dots.resize((target_w, target_h))
+
+            frames_before_clean.append(pil_before_clean)
+            frames_before_dots.append(pil_before_dots)
+            frames_after_clean.append(pil_after_clean)
+            frames_after_dots.append(pil_after_dots)
 
         def frames_to_webp_data_url(pil_frames: List[Image.Image], duration: int = 70) -> str:
             if not pil_frames:

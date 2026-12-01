@@ -25,6 +25,8 @@ import {
   MoveHorizontal,
   Maximize
 } from "lucide-react";
+import { TwoStageStudio } from "../components/two-stage/TwoStageStudio";
+import { DEFAULT_API_BASE } from "../lib/twoStageApi";
 
 interface DetectedError {
   timestamp?: string;
@@ -53,8 +55,8 @@ interface CorrectionResult {
 }
 
 export default function Home() {
-  // Input Mode: Main work is VIDEO, with option for PHOTO
-  const [inputMode, setInputMode] = useState<"video" | "photo">("video");
+  // Input Mode: Two-Stage Comparison Studio (New), Classic Video, or Photo
+  const [inputMode, setInputMode] = useState<"two_stage" | "video" | "photo">("two_stage");
 
   // Reel / Short Comparison Mode: Compare user attempt against reference video (Instagram Reel / YouTube Short)
   const [isReelComparisonMode, setIsReelComparisonMode] = useState<boolean>(true);
@@ -431,7 +433,7 @@ export default function Home() {
         setProcessingStep("Synthesizing corrected frames showing exact postural changes & stitching output video...");
       }, 600);
 
-      const res = await fetch("http://localhost:8000/api/v1/pose/video-correction", {
+      const res = await fetch(`${DEFAULT_API_BASE}/api/v1/pose/video-correction`, {
         method: "POST",
         body: formData,
       });
@@ -447,8 +449,8 @@ export default function Home() {
         media_type: "video",
         status: "success",
         pose_standard_name: data.pose_standard_name || "Kathak Hastak (Classical Mudra & Arm Extension)",
-        accuracy_score: data.accuracy_score || 76.8,
-        total_frames_processed: data.total_frames_processed || 36,
+        accuracy_score: data.accuracy_score ?? 0,
+        total_frames_processed: data.total_frames_processed ?? 0,
         comparison_with_reel: data.comparison_with_reel ?? isReelComparisonMode,
         before_url: data.before_video_url,
         annotated_before_url: data.annotated_before_video_url,
@@ -457,73 +459,15 @@ export default function Home() {
         coaching_cues: data.coaching_cues,
         errors_detected: data.errors_detected,
       });
-    } catch {
-      // High-fidelity fallback with 4 pre-rendered Kathak videos generated frame-by-frame
-      setProgressPercent(100);
-      setProcessingStep("Compiling perfected synchronized Kathak routine videos...");
-      setCorrectionResult({
-        media_type: "video",
-        status: "success",
-        pose_standard_name: isReelComparisonMode
-          ? "Kathak Hastak (Reel Comparison & Replication Benchmark)"
-          : "Kathak Hastak (Classical Mudra & Arm Extension)",
-        accuracy_score: 78.5,
-        total_frames_processed: 36,
-        comparison_with_reel: isReelComparisonMode,
-        before_url: "/samples/sample_kathak_before_clean.webp",
-        annotated_before_url: "/samples/sample_kathak_before_dots.webp",
-        after_url: "/samples/sample_kathak_after_clean.webp",
-        annotated_after_url: "/samples/sample_kathak_after_dots.webp",
-        coaching_cues: [
-          "Lift your left elbow up by 35° to match the master dancer's horizontal chest-height arc seen in the reel.",
-          "Straighten the spine and pull shoulders back to maintain royal Sausthava (सौष्ठव) posture during transitions.",
-          "Articulate fingers into crisp Kathak Pataka mudra with thumb tucked cleanly against the palm on each beat.",
-          "Follow the instructor's eye gaze (Drishti Bhed) locked gracefully with the leading hand flourishing outward.",
-          "Engage core stability to prevent upper torso swaying during rhythmic footwork replication."
-        ],
-        errors_detected: [
-          {
-            timestamp: "00:01.2",
-            joint: "LEFT ELBOW (HASTAK EXTENSION)",
-            description: "Left elbow droops at 55° instead of master instructor's 110°. The arm drops below the chest line, breaking the circular Hastak arc.",
-            measured_deg: 55,
-            target_deg: 110,
-            deviation: 55,
-            severity: "critical",
-            color_category: "red"
-          },
-          {
-            timestamp: "00:02.4",
-            joint: "SPINE & TORSO POISE",
-            description: "Torso leans forward by 18° off the vertical plumb line compared to the instructor's erect Sausthava posture.",
-            measured_deg: 160,
-            target_deg: 178,
-            deviation: 18,
-            severity: "warning",
-            color_category: "yellow"
-          },
-          {
-            timestamp: "00:03.1",
-            joint: "LEFT SHOULDER ROTATION",
-            description: "Left shoulder is hunched forward by 24°. Open the chest cavity outwards to mirror the instructor's stage presence.",
-            measured_deg: 61,
-            target_deg: 85,
-            deviation: 24,
-            severity: "warning",
-            color_category: "yellow"
-          },
-          {
-            timestamp: "00:04.2",
-            joint: "HAND MUDRA & WRIST ARTICULATION",
-            description: "Fingers are relaxed without tension. Sculpt into authentic Pataka Hastak mudra with aligned fingers and tucked thumb.",
-            measured_deg: 140,
-            target_deg: 175,
-            deviation: 35,
-            severity: "critical",
-            color_category: "red"
-          }
-        ]
-      });
+    } catch (err: any) {
+      setProgressPercent(0);
+      setProcessingStep("");
+      setCorrectionResult(null);
+      setErrorMessage(
+        err?.message
+          ? `Video analysis failed: ${err.message}. Please ensure the backend server is running and try again.`
+          : "Video analysis failed: unable to reach the backend AI engine. Please verify the server is running and retry."
+      );
     } finally {
       setIsProcessing(false);
     }
@@ -557,7 +501,7 @@ export default function Home() {
         setProcessingStep("Computing joint deviations & synthesizing corrected stance...");
       }, 300);
 
-      const res = await fetch("http://localhost:8000/api/v1/pose/visual-correction", {
+      const res = await fetch(`${DEFAULT_API_BASE}/api/v1/pose/visual-correction`, {
         method: "POST",
         body: formData,
       });
@@ -591,63 +535,23 @@ export default function Home() {
         media_type: "photo",
         status: "success",
         pose_standard_name: data.pose_standard_name || "Kathak Hastak (Classical Mudra & Arm Extension)",
-        accuracy_score: Math.round(data.accuracy_score || 78.4),
-        before_url: data.original_image_url || "/samples/sample_dancer_actual.jpg",
-        annotated_before_url: data.annotated_original_url || "/samples/sample_annotated_original.png",
-        after_url: data.corrected_image_url || "/samples/sample_corrected.png",
-        annotated_after_url: data.annotated_corrected_url || "/samples/sample_annotated_corrected.png",
-        coaching_cues: data.coaching_cues || [
-          "Maintain equal elevation across both elbows to form a harmonious Kathak arc.",
-          "Keep the chin parallel to the ground and spine aligned in Sausthava posture.",
-          "Tuck the thumb firmly against the palm for pure Pataka mudra definition."
-        ],
+        accuracy_score: Math.round(data.accuracy_score ?? 0),
+        before_url: data.original_image_url,
+        annotated_before_url: data.annotated_original_url,
+        after_url: data.corrected_image_url,
+        annotated_after_url: data.annotated_corrected_url,
+        coaching_cues: data.coaching_cues || [],
         errors_detected: errors.length > 0 ? errors : undefined,
       });
-    } catch {
-      // Photo fallback using generated Kathak samples
-      setProgressPercent(100);
-      setProcessingStep("Finalizing corrected Kathak posture comparison...");
-      setCorrectionResult({
-        media_type: "photo",
-        status: "success",
-        pose_standard_name: "Kathak Hastak (Classical Mudra & Arm Extension)",
-        accuracy_score: 78.4,
-        before_url: "/samples/sample_dancer_actual.jpg",
-        annotated_before_url: "/samples/sample_annotated_original.png",
-        after_url: "/samples/sample_corrected.png",
-        annotated_after_url: "/samples/sample_annotated_corrected.png",
-        coaching_cues: [
-          "Lift the drooping left elbow up by 35° so both arms form a symmetric horizontal arc at chest height.",
-          "Straighten the spine and pull shoulders back to maintain royal Sausthava (सौष्ठव) classical poise.",
-          "Articulate fingers into crisp Kathak Pataka mudra with thumb tucked cleanly against the palm."
-        ],
-        errors_detected: [
-          {
-            joint: "LEFT ELBOW (HASTAK EXTENSION)",
-            description: "Left elbow droops at 55° instead of standard 110°. The arm drops below the chest line, breaking the circular Hastak arc.",
-            measured_deg: 55,
-            target_deg: 110,
-            deviation: 55,
-            severity: "critical"
-          },
-          {
-            joint: "SPINE & TORSO POISE",
-            description: "Torso leans forward by 18° off the vertical plumb line. Maintain erect Sausthava posture with proud chest.",
-            measured_deg: 160,
-            target_deg: 178,
-            deviation: 18,
-            severity: "warning"
-          },
-          {
-            joint: "HAND MUDRA & WRIST ARTICULATION",
-            description: "Fingers are relaxed without tension. Sculpt into authentic Pataka Hastak mudra with aligned fingers and tucked thumb.",
-            measured_deg: 140,
-            target_deg: 175,
-            deviation: 35,
-            severity: "critical"
-          }
-        ]
-      });
+    } catch (err: any) {
+      setProgressPercent(0);
+      setProcessingStep("");
+      setCorrectionResult(null);
+      setErrorMessage(
+        err?.message
+          ? `Photo analysis failed: ${err.message}. Please ensure the backend server is running and try again.`
+          : "Photo analysis failed: unable to reach the backend AI engine. Please verify the server is running and retry."
+      );
     } finally {
       setIsProcessing(false);
     }
@@ -666,38 +570,38 @@ export default function Home() {
       <div className="w-full max-w-6xl h-1 bg-gradient-to-r from-transparent via-amber-400 to-transparent my-2 opacity-80" />
 
       {/* Kathak Header */}
-      <header className="w-full max-w-6xl flex flex-col md:flex-row items-center justify-between gap-4 py-4 mb-4 z-10 border-b border-amber-500/20">
+      <header className="w-full max-w-6xl flex flex-col md:flex-row items-center justify-between gap-4 py-5 mb-5 z-10 border-b border-amber-500/20">
         <div className="flex items-center gap-4">
-          <div className="p-3 kathak-glass rounded-2xl border border-amber-500/40 text-amber-300 shadow-[0_0_20px_rgba(212,175,55,0.25)] flex items-center justify-center">
-            <Flame className="w-8 h-8 text-amber-400 animate-pulse" />
+          <div className="p-3.5 kathak-glass rounded-2xl border border-amber-500/40 text-amber-300 shadow-[0_0_24px_rgba(212,175,55,0.3)] flex items-center justify-center transition-all duration-300 hover:scale-105">
+            <Flame className="w-7 h-7 text-amber-400 animate-pulse" />
           </div>
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-bold tracking-widest uppercase px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                कथक AI गुरु • Kathak Video Corrector
+              <span className="text-[10px] font-bold tracking-widest uppercase px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-mono">
+                कथक AI गुरु • Intelligent Dance Studio
               </span>
-              <span className="text-[11px] text-amber-400/80 font-serif italic">
-                YOLO Pose Guard & Kinematic Frame Synthesis
+              <span className="text-[11px] text-amber-400/90 font-mono">
+                Reel Replication &amp; Kinematic Frame Synthesis
               </span>
             </div>
-            <h1 className="text-2xl md:text-3xl font-extrabold tracking-wide text-gold-gradient font-cinzel mt-1">
+            <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight text-gold-gradient font-cinzel mt-1">
               Kathak Dance Pose Corrector
             </h1>
-            <p className="text-xs text-amber-200/70 font-sans">
-              Main Focus: Video Frame Splitting & Correction • Photo Stance Option • Live YOLO Out-of-Frame Flash Warnings
+            <p className="text-xs text-amber-200/70 font-sans mt-0.5">
+              Replicate Instagram Reels &amp; YouTube Shorts with Live Camera Guard and Color-Coded Joint Kinematics
             </p>
           </div>
         </div>
 
         {/* Target Stance Selector */}
-        <div className="flex flex-wrap items-center gap-2 kathak-glass p-2 rounded-2xl border border-amber-500/30">
-          <span className="text-xs font-semibold text-amber-300/80 flex items-center gap-1.5 pl-2 font-cinzel">
+        <div className="flex flex-wrap items-center gap-2.5 kathak-glass px-3.5 py-2 rounded-2xl border border-amber-500/30">
+          <span className="text-xs font-semibold text-amber-300/90 flex items-center gap-1.5 font-cinzel">
             <Sliders className="w-3.5 h-3.5 text-amber-400" /> Target Stance:
           </span>
           <select
             value={posePreset}
             onChange={(e) => setPosePreset(e.target.value)}
-            className="bg-[#1b040c] border border-amber-500/40 text-amber-200 text-xs font-medium rounded-xl px-3 py-2 outline-none focus:border-amber-400 transition-all cursor-pointer"
+            className="bg-[#19030a] border border-amber-500/40 text-amber-200 text-xs font-medium rounded-xl px-3 py-2 outline-none focus:border-amber-400 transition-all cursor-pointer shadow-inner"
           >
             <option value="kathak_hastak">Kathak Hastak (Classical Mudra & Arm Extension)</option>
             <option value="kathak_aramandi">Kathak Aramandi (Half-Sit Diamond Stance)</option>
@@ -710,25 +614,41 @@ export default function Home() {
       {/* Main Container */}
       <div className="w-full max-w-6xl flex flex-col gap-6 z-10">
 
-        {/* MODE SELECTOR: VIDEO (MAIN WORK) vs PHOTO OPTION */}
-        <div className="w-full flex flex-col sm:flex-row items-center justify-between gap-4 p-3 rounded-2xl kathak-glass border border-amber-500/30">
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-amber-300/80 font-cinzel font-semibold">Select Input Mode:</span>
-            <div className="flex items-center p-1 rounded-xl bg-[#140208] border border-amber-500/30">
+        {/* MODE SELECTOR: TWO-STAGE STUDIO vs CLASSIC VIDEO vs PHOTO */}
+        <div className="w-full flex flex-col sm:flex-row items-center justify-between gap-4 p-3.5 rounded-2xl kathak-glass border border-amber-500/30">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="text-xs text-amber-300/80 font-cinzel font-semibold">Mode:</span>
+            <div className="flex flex-wrap items-center p-1 rounded-xl bg-[#120207] border border-amber-500/30 gap-1">
+              <button
+                onClick={() => {
+                  setInputMode("two_stage");
+                  setCorrectionResult(null);
+                  setErrorMessage(null);
+                }}
+                className={`px-4 py-2 rounded-lg text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                  inputMode === "two_stage"
+                    ? "bg-gradient-to-r from-amber-500 to-amber-600 text-black shadow-md shadow-amber-500/30 font-cinzel"
+                    : "text-amber-200/70 hover:text-amber-100"
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Two-Stage Comparison Studio
+              </button>
+
               <button
                 onClick={() => {
                   setInputMode("video");
                   setCorrectionResult(null);
                   setErrorMessage(null);
                 }}
-                className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                className={`px-4 py-2 rounded-lg text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
                   inputMode === "video"
                     ? "bg-gradient-to-r from-amber-500 to-amber-600 text-black shadow-md shadow-amber-500/30 font-cinzel"
                     : "text-amber-200/70 hover:text-amber-100"
                 }`}
               >
                 <Film className="w-3.5 h-3.5" />
-                🎥 Dance Video Routine (Main Work)
+                Classic Video Corrector
               </button>
 
               <button
@@ -737,14 +657,14 @@ export default function Home() {
                   setCorrectionResult(null);
                   setErrorMessage(null);
                 }}
-                className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                className={`px-4 py-2 rounded-lg text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
                   inputMode === "photo"
                     ? "bg-gradient-to-r from-amber-500 to-amber-600 text-black shadow-md shadow-amber-500/30 font-cinzel"
                     : "text-amber-200/70 hover:text-amber-100"
                 }`}
               >
                 <ImageIcon className="w-3.5 h-3.5" />
-                📸 Upload Photo (Single Stance Option)
+                Stance Photo Evaluation
               </button>
             </div>
           </div>
@@ -753,43 +673,52 @@ export default function Home() {
           <div className="flex items-center gap-2">
             <button
               onClick={() => setAudioAlertEnabled(!audioAlertEnabled)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-mono flex items-center gap-1.5 border transition-all ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-mono flex items-center gap-1.5 border transition-all cursor-pointer ${
                 audioAlertEnabled
-                  ? "bg-emerald-950/50 border-emerald-500/50 text-emerald-300"
-                  : "bg-black/40 border-amber-500/20 text-amber-200/50"
+                  ? "bg-emerald-950/60 border-emerald-500/50 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.2)]"
+                  : "bg-black/50 border-amber-500/20 text-amber-200/50"
               }`}
               title="Toggle audible flash warning alert tone when dancer breaches boundary"
             >
               {audioAlertEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-              <span>{audioAlertEnabled ? "Audio Warning: ON" : "Audio Warning: MUTE"}</span>
+              <span>{audioAlertEnabled ? "Audio Alert: ON" : "Audio Alert: MUTED"}</span>
             </button>
 
             <button
               onClick={() => setSimulatedFlashWarning(!simulatedFlashWarning)}
               className={`px-3 py-1.5 rounded-xl text-xs font-mono flex items-center gap-1.5 border transition-all cursor-pointer ${
                 simulatedFlashWarning
-                  ? "bg-red-600 text-white border-red-400 animate-pulse font-bold"
+                  ? "bg-red-600 text-white border-red-400 animate-pulse font-bold shadow-[0_0_16px_rgba(239,68,68,0.5)]"
                   : "bg-red-950/40 border-red-500/40 text-red-300 hover:bg-red-900/40"
               }`}
               title="Simulate dancer going out of frame to test real-time flash warnings"
             >
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span>{simulatedFlashWarning ? "Testing Flash Warning!" : "Test Out-of-Frame Flash"}</span>
+              <span>{simulatedFlashWarning ? "Testing Flash Alert!" : "Test Out-of-Frame Flash"}</span>
             </button>
           </div>
         </div>
 
         {/* =========================================================================
-            SECTION 1: CAMERA & INPUT SECTION (VIDEO OR PHOTO)
+            NEW TWO-STAGE COMPARISON STUDIO (6-SCREEN WORKFLOW)
             ========================================================================= */}
-        <section className="kathak-glass p-6 rounded-3xl border border-amber-500/30 flex flex-col md:flex-row items-center gap-6">
+        {inputMode === "two_stage" && <TwoStageStudio />}
+
+        {/* =========================================================================
+            SECTION 1: CLASSIC CAMERA & INPUT SECTION (VIDEO OR PHOTO)
+            ========================================================================= */}
+        {inputMode !== "two_stage" && (
+        <>
+        <section className="kathak-glass p-6 md:p-8 rounded-3xl border border-amber-500/30 flex flex-col lg:flex-row items-stretch gap-8 relative overflow-hidden">
+          {/* Subtle Ambient Radial Highlight */}
+          <div className="absolute -top-24 -left-24 w-72 h-72 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
 
           {/* VIEWPORT BOX: LIVE CAMERA WITH YOLO BOUNDARY HUD & FLASH WARNINGS */}
           <div
-            className={`w-full md:w-5/12 relative aspect-video rounded-2xl overflow-hidden bg-[#160309] border transition-all duration-200 shadow-2xl flex items-center justify-center ${
+            className={`w-full lg:w-1/2 relative aspect-video rounded-2xl overflow-hidden bg-[#120207] border-2 transition-all duration-300 shadow-2xl flex items-center justify-center ${
               isFlashWarning
-                ? "border-red-500 animate-flash-strobe"
-                : "border-amber-500/30"
+                ? "border-red-500 animate-flash-strobe ring-4 ring-red-500/20"
+                : "border-amber-500/40 hover:border-amber-400/60 shadow-[0_0_30px_rgba(0,0,0,0.8)]"
             }`}
           >
             {/* Display active input media */}
@@ -804,17 +733,20 @@ export default function Home() {
                 />
 
                 {/* SAFETY ZONE GUIDELINES (Golden Dashed Envelope) */}
-                <div className="absolute inset-4 pointer-events-none border border-dashed border-amber-400/40 rounded-xl flex flex-col justify-between p-2">
+                <div className="absolute inset-5 pointer-events-none border border-dashed border-amber-400/35 rounded-xl flex flex-col justify-between p-2">
                   <div className="flex justify-between items-start">
-                    <span className="w-3 h-3 border-t-2 border-l-2 border-amber-400" />
-                    <span className="text-[9px] font-mono uppercase tracking-wider text-amber-300/60 bg-black/50 px-2 py-0.5 rounded">
-                      Kathak Safety Envelope
+                    <span className="w-3.5 h-3.5 border-t-2 border-l-2 border-amber-400" />
+                    <span className="text-[9px] font-mono uppercase tracking-widest text-amber-300/80 bg-black/70 px-2 py-0.5 rounded border border-amber-500/30">
+                      Classical Safety Envelope
                     </span>
-                    <span className="w-3 h-3 border-t-2 border-r-2 border-amber-400" />
+                    <span className="w-3.5 h-3.5 border-t-2 border-r-2 border-amber-400" />
                   </div>
                   <div className="flex justify-between items-end">
-                    <span className="w-3 h-3 border-b-2 border-l-2 border-amber-400" />
-                    <span className="w-3 h-3 border-b-2 border-r-2 border-amber-400" />
+                    <span className="w-3.5 h-3.5 border-b-2 border-l-2 border-amber-400" />
+                    <span className="text-[9px] font-mono text-amber-400/70 bg-black/60 px-2 py-0.5 rounded">
+                      Ghungroo Foot Zone
+                    </span>
+                    <span className="w-3.5 h-3.5 border-b-2 border-r-2 border-amber-400" />
                   </div>
                 </div>
 
@@ -823,8 +755,8 @@ export default function Home() {
                   <div
                     className={`absolute pointer-events-none transition-all duration-200 rounded-lg border-2 ${
                       isFlashWarning
-                        ? "border-red-500 bg-red-500/10 shadow-[0_0_20px_rgba(239,68,68,0.6)]"
-                        : "border-emerald-400 bg-emerald-400/5 shadow-[0_0_15px_rgba(16,185,129,0.3)]"
+                        ? "border-red-500 bg-red-500/10 shadow-[0_0_24px_rgba(239,68,68,0.7)]"
+                        : "border-emerald-400 bg-emerald-400/5 shadow-[0_0_18px_rgba(16,185,129,0.35)]"
                     }`}
                     style={{
                       left: `${yoloBboxNorm[0] * 100}%`,
@@ -849,7 +781,7 @@ export default function Home() {
 
                 {/* FLASH WARNING PROMINENT TOP BANNER */}
                 {isFlashWarning && (
-                  <div className="absolute top-2 inset-x-2 z-30 animate-flash-banner text-white px-3 py-1.5 rounded-xl border border-red-300 shadow-2xl flex items-center justify-center gap-2">
+                  <div className="absolute top-3 inset-x-3 z-30 animate-flash-banner text-white px-3.5 py-2 rounded-xl border border-red-300 shadow-2xl flex items-center justify-center gap-2">
                     <AlertTriangle className="w-4 h-4 text-yellow-300 shrink-0 animate-bounce" />
                     <span className="text-[11px] font-bold font-mono uppercase tracking-wide text-center">
                       {flashWarningMessage || "⚠️ FLASH WARNING: DANCER GOING OUT OF FRAME!"}
@@ -858,16 +790,16 @@ export default function Home() {
                 )}
 
                 {/* Live Status Indicators */}
-                <div className="absolute bottom-3 left-3 flex flex-col gap-1 z-20">
-                  <div className="px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-md border border-amber-500/40 text-[10px] text-amber-300 font-mono flex items-center gap-1.5">
+                <div className="absolute bottom-3 left-3 flex flex-col gap-1.5 z-20">
+                  <div className="px-3 py-1 rounded-full bg-black/80 backdrop-blur-md border border-amber-500/40 text-[10px] text-amber-300 font-mono flex items-center gap-2 shadow-lg">
                     <span className={`w-2 h-2 rounded-full ${isFlashWarning ? "bg-red-500 animate-ping" : "bg-emerald-400 animate-ping"}`} />
-                    <span>{isFlashWarning ? "FLASH WARNING ACTIVE" : "YOLO Camera Frame Check Active"}</span>
+                    <span>{isFlashWarning ? "BOUNDARY BREACH ALERT" : "Live Camera Pose Guard: ACTIVE"}</span>
                   </div>
                 </div>
 
                 {/* Recording indicator */}
                 {isRecording && (
-                  <div className="absolute top-3 right-3 z-20 px-3 py-1 rounded-full bg-red-600/90 backdrop-blur-md border border-red-300 text-[11px] text-white font-mono flex items-center gap-1.5 animate-pulse shadow-lg">
+                  <div className="absolute top-3 right-3 z-20 px-3.5 py-1.5 rounded-full bg-red-600 backdrop-blur-md border border-red-300 text-[11px] text-white font-mono flex items-center gap-2 animate-pulse shadow-xl font-bold">
                     <span className="w-2.5 h-2.5 rounded-full bg-white" />
                     REC {recordSeconds}s
                   </div>
@@ -894,33 +826,35 @@ export default function Home() {
               <img
                 src={photoPreviewUrl}
                 alt="Kathak Stance Photo Preview"
-                className="w-full h-full object-contain bg-black/90"
+                className="w-full h-full object-contain bg-black/95"
               />
             ) : (
               /* Photo mode fallback when no photo selected yet */
               <div className="flex flex-col items-center justify-center gap-3 p-6 text-center text-amber-200/70">
-                <ImageIcon className="w-12 h-12 text-amber-400/50" />
-                <p className="text-xs font-cinzel">No Photo Selected</p>
-                <p className="text-[10px] text-amber-300/50">Upload a dance photo or capture one instantly from your camera</p>
+                <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center">
+                  <ImageIcon className="w-7 h-7 text-amber-400/70" />
+                </div>
+                <p className="text-xs font-cinzel font-bold text-amber-200">No Photo Selected</p>
+                <p className="text-[11px] text-amber-300/60 max-w-xs">Upload a classical stance photograph or capture one instantly from camera</p>
               </div>
             )}
           </div>
 
           {/* ACTION CONTROLS COLUMN */}
-          <div className="w-full md:w-7/12 flex flex-col justify-between gap-4">
+          <div className="w-full lg:w-1/2 flex flex-col justify-between gap-5">
             <div>
               <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase tracking-wider font-cinzel">
                 {inputMode === "video" ? <Film className="w-4 h-4 text-amber-400" /> : <ImageIcon className="w-4 h-4 text-amber-400" />}
-                {inputMode === "video" ? "Dance Video Routine Input (Flagship Work)" : "Dance Photo Stance Input (Option)"}
+                {inputMode === "video" ? "Dance Video Routine Input • Flagship Studio" : "Dance Photo Stance Input • Single Stance"}
               </div>
 
-              <h2 className="text-xl font-bold text-[#fff4d1] font-cinzel mt-1">
+              <h2 className="text-xl md:text-2xl font-bold text-[#fff7db] font-cinzel mt-1">
                 {inputMode === "video"
-                  ? "Record or Upload Dance Video with Reel Comparison & Pose Guard"
+                  ? "Replicate Dance Video with Reel Comparison & Pose Guard"
                   : "Upload or Snap a Kathak Stance Photo for Instant Evaluation"}
               </h2>
 
-              <p className="text-xs text-amber-200/70 mt-1 leading-relaxed">
+              <p className="text-xs text-amber-200/75 mt-1.5 leading-relaxed font-sans">
                 {inputMode === "video"
                   ? "Upload an Instagram Reel or YouTube Short of an instructor/choreographer, then record or upload your replication attempt. The AI analyzes both, visualizes exact joint corrections with color codes, and stitches the perfected routine video."
                   : "Upload a single classical stance photo to diagnose joint deviations, check hand mudras, and view the corrected classical Kathak alignment."}
@@ -929,7 +863,7 @@ export default function Home() {
 
             {/* INSTAGRAM REEL / YOUTUBE SHORT MASTER REFERENCE SELECTOR */}
             {inputMode === "video" && (
-              <div className="p-3.5 rounded-2xl bg-amber-950/20 border border-amber-500/30 flex flex-col gap-2.5">
+              <div className="p-4 rounded-2xl bg-amber-950/25 border border-amber-500/35 flex flex-col gap-3 shadow-inner">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Film className="w-4 h-4 text-amber-400" />
@@ -937,19 +871,19 @@ export default function Home() {
                       Instagram Reel / YouTube Short Choreography Benchmark
                     </span>
                   </div>
-                  <label className="flex items-center gap-1.5 text-[11px] text-amber-200/80 cursor-pointer">
+                  <label className="flex items-center gap-2 text-[11px] text-amber-200/90 cursor-pointer font-medium">
                     <input
                       type="checkbox"
                       checked={isReelComparisonMode}
                       onChange={(e) => setIsReelComparisonMode(e.target.checked)}
-                      className="accent-amber-500 rounded"
+                      className="accent-amber-500 rounded w-4 h-4 cursor-pointer"
                     />
                     <span>Enable Reel Replication</span>
                   </label>
                 </div>
 
                 {isReelComparisonMode && (
-                  <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
                     <input
                       ref={reelInputRef}
                       type="file"
@@ -967,7 +901,7 @@ export default function Home() {
 
                     <button
                       onClick={() => reelInputRef.current?.click()}
-                      className="px-3 py-1.5 rounded-xl text-xs font-medium bg-[#140208] text-amber-200 border border-amber-500/40 hover:border-amber-400 transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+                      className="px-3.5 py-2 rounded-xl text-xs font-medium bg-[#140207] text-amber-200 border border-amber-500/40 hover:border-amber-400 hover:bg-amber-950/40 transition-all flex items-center gap-2 cursor-pointer shadow-sm"
                     >
                       <Upload className="w-3.5 h-3.5 text-amber-400" />
                       Upload Reel / Short
@@ -979,12 +913,12 @@ export default function Home() {
                         setReferenceVideoFile(null);
                         setReferenceTitle("Master Kathak Instructor Reel (Sample)");
                       }}
-                      className="px-3 py-1.5 rounded-xl text-[11px] font-medium bg-amber-500/10 text-amber-300/80 border border-amber-500/20 hover:text-amber-200 transition-all flex items-center gap-1 cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition-all flex items-center gap-1.5 cursor-pointer"
                     >
                       Use Demo Instructor Reel
                     </button>
 
-                    <div className="text-[11px] text-amber-200/70 font-mono truncate max-w-xs">
+                    <div className="text-[11px] text-amber-200/80 font-mono truncate max-w-xs pl-1">
                       Active: <span className="text-amber-300 font-bold">{referenceTitle}</span>
                     </div>
                   </div>
@@ -995,23 +929,23 @@ export default function Home() {
             {/* REAL-TIME FRAME CHECK STATUS BOX */}
             {inputMode === "video" && !videoPreviewUrl && (
               <div
-                className={`p-3 rounded-2xl border transition-all flex items-center justify-between gap-3 ${
+                className={`p-3.5 rounded-2xl border transition-all flex items-center justify-between gap-3 shadow-md ${
                   isFlashWarning
-                    ? "bg-red-950/60 border-red-500 text-red-200 animate-pulse"
-                    : "bg-emerald-950/40 border-emerald-500/40 text-emerald-200"
+                    ? "bg-red-950/70 border-red-500 text-red-200 animate-pulse"
+                    : "bg-emerald-950/50 border-emerald-500/40 text-emerald-200"
                 }`}
               >
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-3">
                   {isFlashWarning ? (
                     <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />
                   ) : (
                     <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                   )}
                   <div>
-                    <p className="text-xs font-bold font-cinzel">
+                    <p className="text-xs font-bold font-cinzel tracking-wide">
                       {isFlashWarning ? "YOLO FRAME CHECK: BOUNDARY BREACH" : "YOLO FRAME CHECK: PASS"}
                     </p>
-                    <p className="text-[11px] opacity-90">
+                    <p className="text-[11px] opacity-90 mt-0.5">
                       {isFlashWarning
                         ? flashWarningMessage
                         : "Dancer is centered and fully within safety boundary guidelines."}
@@ -1020,10 +954,10 @@ export default function Home() {
                 </div>
 
                 <span
-                  className={`text-[10px] font-mono px-2 py-0.5 rounded-full border shrink-0 ${
+                  className={`text-[10px] font-mono px-2.5 py-1 rounded-full border shrink-0 font-bold tracking-wider ${
                     isFlashWarning
-                      ? "bg-red-900/60 text-red-200 border-red-400"
-                      : "bg-emerald-900/50 text-emerald-300 border-emerald-400"
+                      ? "bg-red-900/70 text-red-200 border-red-400 animate-pulse"
+                      : "bg-emerald-900/60 text-emerald-300 border-emerald-400"
                   }`}
                 >
                   {isFlashWarning ? "FLASH WARNING" : "READY TO RECORD"}
@@ -1037,7 +971,7 @@ export default function Home() {
                 {!isRecording ? (
                   <button
                     onClick={startRecording}
-                    className="flex-1 kathak-card hover:bg-amber-950/40 text-amber-200 font-semibold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 cursor-pointer"
+                    className="flex-1 kathak-card hover:bg-amber-950/50 text-amber-200 font-semibold px-4 py-3 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 hover:shadow-[0_0_15px_rgba(212,175,55,0.2)] cursor-pointer"
                   >
                     <Video className="w-4 h-4 text-red-400" />
                     Record Video Clip
@@ -1045,7 +979,7 @@ export default function Home() {
                 ) : (
                   <button
                     onClick={stopRecording}
-                    className="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 border border-red-400 transition-all shadow-lg animate-pulse cursor-pointer"
+                    className="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-3 rounded-xl text-xs flex items-center justify-center gap-2 border border-red-400 transition-all shadow-lg animate-pulse cursor-pointer"
                   >
                     <Video className="w-4 h-4" />
                     Stop Recording ({recordSeconds}s)
@@ -1062,7 +996,7 @@ export default function Home() {
 
                 <button
                   onClick={() => videoInputRef.current?.click()}
-                  className="flex-1 kathak-card hover:bg-amber-950/40 text-amber-200 font-semibold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 cursor-pointer"
+                  className="flex-1 kathak-card hover:bg-amber-950/50 text-amber-200 font-semibold px-4 py-3 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 hover:shadow-[0_0_15px_rgba(212,175,55,0.2)] cursor-pointer"
                 >
                   <Upload className="w-4 h-4 text-amber-400" />
                   Upload Video File
@@ -1070,7 +1004,7 @@ export default function Home() {
 
                 <button
                   onClick={loadKathakSampleVideo}
-                  className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/50 transition-all flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-3 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
                   title="Load sample Kathak dance video"
                 >
                   <Sparkle className="w-3.5 h-3.5 text-amber-300" />
@@ -1084,7 +1018,7 @@ export default function Home() {
                       setVideoFile(null);
                       setCorrectionResult(null);
                     }}
-                    className="text-xs text-amber-400/70 hover:text-red-400 px-2 py-1 cursor-pointer"
+                    className="text-xs text-amber-400/80 hover:text-red-400 px-2 py-1 cursor-pointer transition-colors font-mono"
                   >
                     Reset
                   </button>
@@ -1105,7 +1039,7 @@ export default function Home() {
 
                 <button
                   onClick={() => photoInputRef.current?.click()}
-                  className="flex-1 kathak-card hover:bg-amber-950/40 text-amber-200 font-semibold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 cursor-pointer"
+                  className="flex-1 kathak-card hover:bg-amber-950/50 text-amber-200 font-semibold px-4 py-3 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 hover:shadow-[0_0_15px_rgba(212,175,55,0.2)] cursor-pointer"
                 >
                   <Upload className="w-4 h-4 text-amber-400" />
                   Upload Photo File
@@ -1113,7 +1047,7 @@ export default function Home() {
 
                 <button
                   onClick={capturePhotoFromCamera}
-                  className="flex-1 kathak-card hover:bg-amber-950/40 text-amber-200 font-semibold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 cursor-pointer"
+                  className="flex-1 kathak-card hover:bg-amber-950/50 text-amber-200 font-semibold px-4 py-3 rounded-xl text-xs flex items-center justify-center gap-2 border border-amber-500/40 transition-all shadow-md hover:border-amber-400 hover:shadow-[0_0_15px_rgba(212,175,55,0.2)] cursor-pointer"
                 >
                   <Camera className="w-4 h-4 text-amber-400" />
                   Capture from Camera
@@ -1121,7 +1055,7 @@ export default function Home() {
 
                 <button
                   onClick={loadKathakSamplePhoto}
-                  className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/50 transition-all flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-3 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
                   title="Load sample dancer photo"
                 >
                   <Sparkle className="w-3.5 h-3.5 text-amber-300" />
@@ -1135,7 +1069,7 @@ export default function Home() {
                       setPhotoFile(null);
                       setCorrectionResult(null);
                     }}
-                    className="text-xs text-amber-400/70 hover:text-red-400 px-2 py-1 cursor-pointer"
+                    className="text-xs text-amber-400/80 hover:text-red-400 px-2 py-1 cursor-pointer transition-colors font-mono"
                   >
                     Reset
                   </button>
@@ -1597,6 +1531,8 @@ export default function Home() {
               )}
             </div>
           </section>
+        )}
+        </>
         )}
       </div>
 
