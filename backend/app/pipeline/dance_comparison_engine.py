@@ -35,6 +35,7 @@ from app.pipeline.beat_tracker import (
     extract_musical_beats,
 )
 from app.pipeline.dtw_aligner import DTWAlignerEngine
+from app.pipeline.kathak_ai_engine import KathakDataProcessor
 from app.pipeline.movement_segmenter import MovementSegment, MovementSegmenter
 from app.pipeline.pose_sequence_extractor import (
     CANONICAL_JOINT_ANGLES,
@@ -182,20 +183,21 @@ class ComparisonReport(BaseModel):
     confidence_scores: ConfidenceScores
     timestamped_correction_events: List[TimestampedCorrectionEvent]
     execution_time_sec: float
+    mirror_detected: bool = False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Joint-to-Landmark Index Mapping for Per-Joint Confidence Checks
 # ─────────────────────────────────────────────────────────────────────────────
 
-JOINT_LANDMARK_TRIPLETS: Dict[str, Tuple[int, int, int]] = {
+JOINT_LANDMARK_TRIPLETS: Dict[str, Tuple[int, ...]] = {
     "left_knee": (23, 25, 27),
     "right_knee": (24, 26, 28),
     "left_elbow": (11, 13, 15),
     "right_elbow": (12, 14, 16),
     "left_hip": (11, 23, 25),
     "right_hip": (12, 24, 26),
-    "spine_torso": (11, 23, 27),
+    "spine_torso": (11, 12, 23, 24, 27, 28),
 }
 
 
@@ -274,13 +276,30 @@ class DanceComparisonEngine:
         valid_mask: np.ndarray,
     ) -> np.ndarray:
         """
-        Constructs a scale-balanced (T, 57) feature matrix (50D normalized pose + 7D scaled joint angles)
-        for FastDTW. Invalid frames are forward/backward-filled ONLY for DTW path continuity,
-        while valid_mask strictly gates all error/accuracy calculations.
+        Constructs a calibrated, scale-balanced (T, 57) feature matrix
+        (50D clipped hip-normalized pose + 7D unit-scaled 3D joint angles)
+        for FastDTW. Invalid frames are nearest-valid-filled ONLY for DTW path
+        continuity, while valid_mask strictly gates all error/accuracy calculations.
         """
         T = len(landmarks_3d)
-        angles_scaled = joint_angles / 180.0
-        feats = np.hstack([biomechanical_features, angles_scaled]).astype(np.float32)
+        bio = np.nan_to_num(
+            np.asarray(biomechanical_features, dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        # Prevent sideways hip-width collapse from exploding 50D feature norms
+        bio_scaled = (np.clip(bio, -6.0, 6.0) / 3.0) * 0.65
+
+        angles = np.nan_to_num(
+            np.asarray(joint_angles, dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        angles_scaled = (np.clip(angles, 0.0, 180.0) / 180.0) * 1.5
+
+        feats = np.hstack([bio_scaled, angles_scaled]).astype(np.float32)
 
         valid_indices = np.where(valid_mask)[0]
         if len(valid_indices) > 0 and len(valid_indices) < T:
@@ -291,6 +310,107 @@ class DanceComparisonEngine:
                     feats[t] = feats[nearest]
 
         return np.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
+
+    @staticmethod
+    def _joint_confidence(conf_row: np.ndarray, j_name: str, min_conf: float) -> Tuple[bool, float]:
+        """
+        Evaluates per-joint landmark visibility.
+        For `spine_torso`, gates across left+right shoulders/hips/ankles (11,12,23,24,27,28),
+        requiring at least one valid shoulder, hip, and ankle landmark.
+        """
+        indices = JOINT_LANDMARK_TRIPLETS[j_name]
+        if j_name == "spine_torso":
+            sh_conf = max(float(conf_row[11]), float(conf_row[12]))
+            hip_conf = max(float(conf_row[23]), float(conf_row[24]))
+            ank_conf = max(float(conf_row[27]), float(conf_row[28]))
+            mean_conf = float(np.mean([sh_conf, hip_conf, ank_conf]))
+            is_ok = (sh_conf >= min_conf and hip_conf >= min_conf and ank_conf >= min_conf)
+            return is_ok, mean_conf
+        mean_conf = float(np.mean(conf_row[list(indices)]))
+        return mean_conf >= min_conf, mean_conf
+
+    @staticmethod
+    def _warp_student_timestamps_to_ref(
+        stu_peak_times: np.ndarray,
+        stu_timestamps: np.ndarray,
+        ref_timestamps: np.ndarray,
+        warp_path: List[Tuple[int, int]],
+    ) -> np.ndarray:
+        """Maps student velocity-peak timestamps onto the reference timeline via DTW warp_path."""
+        if (
+            len(stu_peak_times) == 0
+            or len(stu_timestamps) == 0
+            or len(ref_timestamps) == 0
+            or not warp_path
+        ):
+            return stu_peak_times
+
+        stu_to_ref_times: Dict[int, List[float]] = {}
+        for r_i, s_i in warp_path:
+            if r_i < len(ref_timestamps) and s_i < len(stu_timestamps):
+                stu_to_ref_times.setdefault(s_i, []).append(float(ref_timestamps[r_i]))
+
+        if not stu_to_ref_times:
+            return stu_peak_times
+
+        mapped_keys = np.asarray(sorted(stu_to_ref_times.keys()), dtype=np.int32)
+        warped: List[float] = []
+        for t_stu in stu_peak_times:
+            s_idx = int(np.argmin(np.abs(stu_timestamps - float(t_stu))))
+            if s_idx in stu_to_ref_times:
+                warped.append(float(np.mean(stu_to_ref_times[s_idx])))
+            else:
+                nearest_k = int(mapped_keys[np.argmin(np.abs(mapped_keys - s_idx))])
+                warped.append(float(np.mean(stu_to_ref_times[nearest_k])))
+        return np.asarray(sorted(warped), dtype=np.float64)
+
+    @classmethod
+    def _detect_mirror_diagnostic(
+        cls,
+        ref_feats: np.ndarray,
+        unmirrored_norm_err: float,
+        stu_lms_3d: np.ndarray,
+        stu_angles: np.ndarray,
+        stu_valid_mask: np.ndarray,
+    ) -> bool:
+        """
+        Diagnostic-only mirror check: compares normalized DTW distance against
+        a horizontally mirrored + left/right-swapped student trajectory.
+        Does NOT mutate warp_path or rendered video frame alignment.
+        """
+        if (
+            len(ref_feats) < 4
+            or len(stu_lms_3d) < 4
+            or unmirrored_norm_err <= 0.05
+            or not np.any(stu_valid_mask)
+        ):
+            return False
+
+        mirrored_lms = np.array(stu_lms_3d, dtype=np.float32, copy=True)
+        mirrored_lms[:, :, 0] *= -1.0
+        for l_idx, r_idx in (
+            (11, 12), (13, 14), (15, 16), (17, 18), (19, 20), (21, 22),
+            (23, 24), (25, 26), (27, 28), (29, 30), (31, 32),
+        ):
+            tmp = mirrored_lms[:, l_idx].copy()
+            mirrored_lms[:, l_idx] = mirrored_lms[:, r_idx]
+            mirrored_lms[:, r_idx] = tmp
+
+        mirrored_angles = np.array(stu_angles, dtype=np.float32, copy=True)
+        if mirrored_angles.ndim == 2 and mirrored_angles.shape[1] >= 6:
+            for l_col, r_col in ((0, 1), (2, 3), (4, 5)):
+                tmp_c = mirrored_angles[:, l_col].copy()
+                mirrored_angles[:, l_col] = mirrored_angles[:, r_col]
+                mirrored_angles[:, r_col] = tmp_c
+
+        mirrored_bio = KathakDataProcessor.extract_50d_features(mirrored_lms).astype(np.float32)
+        mirrored_feats = cls._build_alignment_features(
+            mirrored_lms, mirrored_bio, mirrored_angles, stu_valid_mask
+        )
+        mir_dist, mir_path, _ = DTWAlignerEngine.align_joint_trajectories(ref_feats, mirrored_feats)
+        feat_dim = max(int(ref_feats.shape[1]) if ref_feats.ndim == 2 else 1, 1)
+        mir_norm_err = float(mir_dist) / (max(len(mir_path), 1) * float(np.sqrt(feat_dim)))
+        return bool(mir_norm_err < unmirrored_norm_err * 0.90)
 
     # ── Main Comparison Entrypoints ──────────────────────────────────────────
 
@@ -450,13 +570,12 @@ class DanceComparisonEngine:
             yaw_errors.append(yaw_err)
             lean_errors.append(lean_err)
 
-            # D. Per-joint angular deviations (gated by triplet landmark confidence)
+            # D. Per-joint angular deviations (gated by triplet/torso landmark confidence)
             frame_joint_errs: Dict[str, float] = {}
             for j_idx, j_name in enumerate(joint_names):
-                triplet = JOINT_LANDMARK_TRIPLETS[j_name]
-                s_joint_conf = float(np.mean(stu_seq.landmark_confidence[s_idx, list(triplet)]))
-                r_joint_conf = float(np.mean(ref_conf[r_idx, list(triplet)]))
-                if s_joint_conf >= self.min_pair_confidence and r_joint_conf >= self.min_pair_confidence:
+                s_ok_j, _ = self._joint_confidence(stu_seq.landmark_confidence[s_idx], j_name, self.min_pair_confidence)
+                r_ok_j, _ = self._joint_confidence(ref_conf[r_idx], j_name, self.min_pair_confidence)
+                if s_ok_j and r_ok_j:
                     diff = abs(float(stu_seq.joint_angles[s_idx, j_idx]) - float(ref_angles[r_idx, j_idx]))
                     per_joint_diffs[j_name].append(diff)
                     frame_joint_errs[j_name] = diff
@@ -569,8 +688,17 @@ class DanceComparisonEngine:
             joint_score = 0.0
 
         # 7. Temporal & Rhythm Alignment
-        mean_dtw_err = dtw_dist / (len(ref_feats) + 1e-8)
-        dtw_tempo_score = float(np.clip(100.0 * np.exp(-0.04 * mean_dtw_err), 0.0, 100.0))
+        feature_dim = max(int(ref_feats.shape[1]) if ref_feats.ndim == 2 else 1, 1)
+        mean_dtw_err = float(dtw_dist) / (max(len(warp_path), 1) * float(np.sqrt(feature_dim)))
+        dtw_tempo_score = float(np.clip(100.0 * np.exp(-1.5 * mean_dtw_err), 0.0, 100.0))
+
+        mirror_detected = self._detect_mirror_diagnostic(
+            ref_feats=ref_feats,
+            unmirrored_norm_err=mean_dtw_err,
+            stu_lms_3d=stu_seq.landmarks_3d,
+            stu_angles=stu_seq.joint_angles,
+            stu_valid_mask=stu_seq.valid_frame_mask,
+        )
 
         mean_lag = float(np.mean(phase_lags_sec)) if phase_lags_sec else 0.0
         max_abs_lag = float(np.max(np.abs(phase_lags_sec))) if phase_lags_sec else 0.0
@@ -580,7 +708,7 @@ class DanceComparisonEngine:
         stu_dur = float(stu_probe.duration_sec)
         tempo_ratio = round(stu_dur / max(ref_dur, 1e-4), 3)
 
-        # Kinematic velocity peak alignment
+        # Kinematic velocity peak alignment (warped onto reference timeline)
         stu_v_peaks = extract_kinematic_beats(
             [lm for lm in stu_seq.landmarks_3d],
             fps=stu_plan.target_fps,
@@ -588,8 +716,10 @@ class DanceComparisonEngine:
             min_interval_seconds=0.25,
         )
         if len(ref_v_peaks) > 0 and len(stu_v_peaks) > 0:
-            # Warp student velocity peaks via nearest aligned timestamp
-            kin_bas = compute_beat_alignment_score(ref_v_peaks, stu_v_peaks, tolerance_seconds=0.25)
+            warped_stu_v_peaks = self._warp_student_timestamps_to_ref(
+                stu_v_peaks, stu_seq.timestamps_sec, ref_ts, warp_path
+            )
+            kin_bas = compute_beat_alignment_score(ref_v_peaks, warped_stu_v_peaks, tolerance_seconds=0.25)
             kin_peak_score = float(kin_bas["rhythm_score_pct"])
         else:
             kin_peak_score = dtw_tempo_score
@@ -599,7 +729,7 @@ class DanceComparisonEngine:
         if stu_probe.has_audio and len(stu_musical_beats) > 0:
             bas = compute_beat_alignment_score(stu_musical_beats, stu_v_peaks, tolerance_seconds=0.18)
             beat_score = float(bas["rhythm_score_pct"])
-            mean_beat_offset = float(bas["mean_beat_offset_sec"])
+            mean_beat_offset = float(bas.get("mean_beat_offset_sec", 0.0))
             rhythm_score = 0.45 * dtw_tempo_score + 0.35 * beat_score + 0.20 * kin_peak_score
         else:
             rhythm_score = 0.60 * dtw_tempo_score + 0.40 * kin_peak_score
@@ -718,8 +848,9 @@ class DanceComparisonEngine:
                 dev = p["joint_errs"][j_name]
                 measured = float(stu_seq.joint_angles[s_idx, j_idx])
                 target = float(ref_angles[r_idx, j_idx])
-                triplet = JOINT_LANDMARK_TRIPLETS[j_name]
-                ev_conf = float(np.mean(stu_seq.landmark_confidence[s_idx, list(triplet)]))
+                _, ev_conf = self._joint_confidence(
+                    stu_seq.landmark_confidence[s_idx], j_name, self.min_pair_confidence
+                )
 
                 assessment = temporal_classifier.classify_joint(
                     joint_name=j_name,
@@ -863,4 +994,5 @@ class DanceComparisonEngine:
             ),
             timestamped_correction_events=correction_events,
             execution_time_sec=elapsed,
+            mirror_detected=mirror_detected,
         )

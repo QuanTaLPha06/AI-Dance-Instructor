@@ -1,0 +1,163 @@
+{
+  "verified_at_utc": "2026-12-07T10:04:57.243114+00:00",
+  "key_masked": "sk-or-v1...f57d",
+  "base_url": "https://openrouter.ai/api/v1",
+  "configured_default_model": "google/gemini-2.0-flash-001",
+  "openrouter_enabled_flag_in_env": false,
+  "selected_verification": {
+    "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+    "model": "openai/gpt-4o-mini",
+    "http_status": 200,
+    "latency_ms": 1680.02,
+    "success": true,
+    "response_valid": true,
+    "key_masked": "sk-or-v1...f57d",
+    "error": null,
+    "sample_output_preview": "At 1.2s, extend your right elbow from 82.0\u00b0 to 110.0\u00b0 to achieve the correct Hastak reach.",
+    "auth_http_status": 200,
+    "auth_latency_ms": 48.11,
+    "usage": {
+      "prompt_tokens": 201,
+      "completion_tokens": 31,
+      "total_tokens": 232,
+      "cost": 4.875e-05,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 4.875e-05,
+        "upstream_inference_prompt_cost": 3.015e-05,
+        "upstream_inference_completions_cost": 1.86e-05
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "key_info": {
+      "label": "[REDACTED]...57d",
+      "limit": null,
+      "limit_remaining": null,
+      "usage": 0.0002367,
+      "is_free_tier": true,
+      "rate_limit": {
+        "requests": -1,
+        "interval": "10s",
+        "note": "This field is deprecated and safe to ignore."
+      }
+    }
+  },
+  "model_attempts": [
+    {
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "google/gemini-2.0-flash-001",
+      "http_status": 404,
+      "latency_ms": 0.0,
+      "success": false,
+      "response_valid": false,
+      "key_masked": "sk-or-v1...f57d",
+      "error": "http_404:google/gemini-2.0-flash-001 is no longer available on OpenRouter: no provider serves this model anymore. See available models at https://openrouter.ai/models",
+      "sample_output_preview": null,
+      "auth_http_status": 200,
+      "auth_latency_ms": 608.17,
+      "usage": null,
+      "key_info": {
+        "label": "[REDACTED]...57d",
+        "limit": null,
+        "limit_remaining": null,
+        "usage": 0.0002367,
+        "is_free_tier": true,
+        "rate_limit": {
+          "requests": -1,
+          "interval": "10s",
+          "note": "This field is deprecated and safe to ignore."
+        }
+      }
+    },
+    {
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "openai/gpt-4o-mini",
+      "http_status": 200,
+      "latency_ms": 1680.02,
+      "success": true,
+      "response_valid": true,
+      "key_masked": "sk-or-v1...f57d",
+      "error": null,
+      "sample_output_preview": "At 1.2s, extend your right elbow from 82.0\u00b0 to 110.0\u00b0 to achieve the correct Hastak reach.",
+      "auth_http_status": 200,
+      "auth_latency_ms": 48.11,
+      "usage": {
+        "prompt_tokens": 201,
+        "completion_tokens": 31,
+        "total_tokens": 232,
+        "cost": 4.875e-05,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 4.875e-05,
+          "upstream_inference_prompt_cost": 3.015e-05,
+          "upstream_inference_completions_cost": 1.86e-05
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "key_info": {
+        "label": "[REDACTED]...57d",
+        "limit": null,
+        "limit_remaining": null,
+        "usage": 0.0002367,
+        "is_free_tier": true,
+        "rate_limit": {
+          "requests": -1,
+          "interval": "10s",
+          "note": "This field is deprecated and safe to ignore."
+        }
+      }
+    }
+  ],
+  "feedback_engine_live_check": {
+    "executed": true,
+    "used_llm_phrasing": true,
+    "coach_summary_generated": true,
+    "llm_model_used": "openai/gpt-4o-mini",
+    "llm_fallback_reason": null,
+    "latency_ms": 3520.33,
+    "sample_corrections": [
+      {
+        "joint_name": "left_knee",
+        "student_angle": 150.0,
+        "reference_angle": 115.0,
+        "timestamp": 2.4,
+        "suggested_correction": "At 2.4s, increase your left knee bend from 150.0\u00b0 to 115.0\u00b0 to achieve a balanced half-sit stance."
+      },
+      {
+        "joint_name": "right_elbow",
+        "student_angle": 82.0,
+        "reference_angle": 110.0,
+        "timestamp": 1.2,
+        "suggested_correction": "At 1.2s, extend your right elbow to reach 110\u00b0 for a cleaner Hastak phrase, correcting the current 82\u00b0 position."
+      }
+    ],
+    "coach_summary": "Great job achieving an overall score of 76.5% with strong alignment confidence at 91.0%. Focus on correcting the left knee angle at 2.4 seconds and the right elbow angle at 1.2 seconds to enhance your movement accuracy and maintain proper posture. Keep working on your rhythm, aiming to improve your beat alignment score of 72.0% for a more cohesive performance."
+  },
+  "invalid_key_fallback_check": {
+    "used_llm_phrasing": false,
+    "coach_summary": null,
+    "llm_fallback_reason": "OpenRouterFallbackError: http_401:User not found.",
+    "immediate_corrections_count": 2,
+    "overall_score_preserved": true
+  }
+}

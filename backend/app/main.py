@@ -20,6 +20,7 @@ from PIL import Image
 import io
 import base64
 import time
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 from app.core.genre_configs import GENRE_PROFILES, get_genre_profile
@@ -52,7 +53,16 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from app.infra.secure_routes import router as secure_router
 from app.infra.two_stage_routes import router as two_stage_router
+from app.infra.media_sandbox import stream_upload_with_limit
 from app.core.config import get_settings, redact_sensitive
+
+_ALLOWED_VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+
+
+def _safe_video_suffix(filename: Optional[str]) -> str:
+    base_name = Path(filename or "video.mp4").name
+    raw_suffix = Path(base_name).suffix.lower()
+    return raw_suffix if raw_suffix in _ALLOWED_VIDEO_SUFFIXES else ".mp4"
 
 
 @asynccontextmanager
@@ -162,11 +172,9 @@ async def create_profile(
     musical beats once, caching them to disk (.npz) for instantaneous comparisons.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
-        suffix = os.path.splitext(video.filename or "ref.mp4")[1] or ".mp4"
+        suffix = _safe_video_suffix(video.filename)
         ref_path = os.path.join(tmpdir, f"ref_upload{suffix}")
-
-        with open(ref_path, "wb") as f_ref:
-            shutil.copyfileobj(video.file, f_ref)
+        await stream_upload_with_limit(video, ref_path, max_bytes=get_settings().max_upload_bytes)
 
         try:
             profile_meta = ProfileCacheManager.create_or_update_profile(
@@ -180,8 +188,10 @@ async def create_profile(
                 "message": f"Profile created and cached for {dancer_name}.",
                 "profile": profile_meta
             }
+        except HTTPException:
+            raise
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed caching profile: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Failed caching profile: {redact_sensitive(str(e))}")
 
 
 @app.get("/api/v1/profiles")
@@ -218,10 +228,9 @@ async def ingest_reference_video(
     and outputs a validated REFERENCE_READY profile.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
-        suffix = os.path.splitext(video.filename or "reference.mp4")[1] or ".mp4"
+        suffix = _safe_video_suffix(video.filename)
         ref_path = os.path.join(tmpdir, f"ingest_ref{suffix}")
-        with open(ref_path, "wb") as f_out:
-            shutil.copyfileobj(video.file, f_out)
+        await stream_upload_with_limit(video, ref_path, max_bytes=get_settings().max_upload_bytes)
 
         try:
             analyzer = ReferenceAnalyzer()
@@ -233,12 +242,14 @@ async def ingest_reference_video(
                 profile_id=profile_id
             )
             return result.model_dump()
+        except HTTPException:
+            raise
         except VideoValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Reference ingestion failed: {str(exc)}")
+            raise HTTPException(status_code=500, detail=f"Reference ingestion failed: {redact_sensitive(str(exc))}")
 
 
 @app.get("/api/v1/reference/{profile_id}")
@@ -392,16 +403,21 @@ async def create_attempt_job(
     """
     job_id = str(uuid.uuid4())
     temp_dir = tempfile.mkdtemp()
-    att_path = os.path.join(temp_dir, f"att_{job_id}.mp4")
-
-    with open(att_path, "wb") as f_att:
-        shutil.copyfileobj(video.file, f_att)
+    att_suffix = _safe_video_suffix(video.filename)
+    att_path = os.path.join(temp_dir, f"att_{job_id}{att_suffix}")
+    max_bytes = get_settings().max_upload_bytes
 
     ref_path = None
-    if reference_video is not None:
-        ref_path = os.path.join(temp_dir, f"ref_{job_id}.mp4")
-        with open(ref_path, "wb") as f_ref:
-            shutil.copyfileobj(reference_video.file, f_ref)
+    try:
+        await stream_upload_with_limit(video, att_path, max_bytes=max_bytes)
+
+        if reference_video is not None:
+            ref_suffix = _safe_video_suffix(reference_video.filename)
+            ref_path = os.path.join(temp_dir, f"ref_{job_id}{ref_suffix}")
+            await stream_upload_with_limit(reference_video, ref_path, max_bytes=max_bytes)
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
 
     ANALYSIS_JOBS[job_id] = {
         "status": "queued",
@@ -452,14 +468,14 @@ async def analyze_dance_videos(
     job_id = str(uuid.uuid4())
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        ref_path = os.path.join(tmpdir, f"ref_{reference_video.filename}")
-        att_path = os.path.join(tmpdir, f"att_{attempt_video.filename}")
+        ref_suffix = _safe_video_suffix(reference_video.filename)
+        att_suffix = _safe_video_suffix(attempt_video.filename)
+        ref_path = os.path.join(tmpdir, f"ref_upload{ref_suffix}")
+        att_path = os.path.join(tmpdir, f"att_upload{att_suffix}")
+        max_bytes = get_settings().max_upload_bytes
 
-        with open(ref_path, "wb") as f_ref:
-            shutil.copyfileobj(reference_video.file, f_ref)
-
-        with open(att_path, "wb") as f_att:
-            shutil.copyfileobj(attempt_video.file, f_att)
+        await stream_upload_with_limit(reference_video, ref_path, max_bytes=max_bytes)
+        await stream_upload_with_limit(attempt_video, att_path, max_bytes=max_bytes)
 
         try:
             # 1. Extract 3D Pose Sequences
@@ -491,8 +507,10 @@ async def analyze_dance_videos(
             ANALYSIS_JOBS[job_id] = response_payload
             return response_payload
 
+        except HTTPException:
+            raise
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Processing failed: {redact_sensitive(str(e))}")
 
 
 # ==============================================================================
@@ -582,8 +600,10 @@ async def generate_visual_pose_correction(
             "yolo_confidence": results.get("yolo_confidence", 0.0)
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Visual pose correction failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Visual pose correction failed: {redact_sensitive(str(e))}")
 
 
 @app.post("/api/v1/pose/video-correction")
@@ -609,20 +629,19 @@ async def generate_video_pose_correction(
 
     corrector = get_qwen_corrector()
     with tempfile.TemporaryDirectory() as tmpdir:
-        suffix = os.path.splitext(video_file.filename or "video.mp4")[1] or ".mp4"
+        max_bytes = get_settings().max_upload_bytes
+        suffix = _safe_video_suffix(video_file.filename)
         input_vid_path = os.path.join(tmpdir, f"input_upload{suffix}")
-        with open(input_vid_path, "wb") as f_out:
-            shutil.copyfileobj(video_file.file, f_out)
+        await stream_upload_with_limit(video_file, input_vid_path, max_bytes=max_bytes)
 
         # Handle optional reference video (e.g. Instagram Reel / YouTube Short)
         # Extract reference 3D landmarks & 50D biomechanical features for DTW temporal alignment
         ref_lms_seq: List[np.ndarray] = []
         has_ref_video = False
         if reference_video is not None and reference_video.filename:
-            ref_suffix = os.path.splitext(reference_video.filename)[1] or ".mp4"
+            ref_suffix = _safe_video_suffix(reference_video.filename)
             ref_vid_path = os.path.join(tmpdir, f"ref_upload{ref_suffix}")
-            with open(ref_vid_path, "wb") as f_ref:
-                shutil.copyfileobj(reference_video.file, f_ref)
+            await stream_upload_with_limit(reference_video, ref_vid_path, max_bytes=max_bytes)
             ref_cap = cv2.VideoCapture(ref_vid_path)
             if ref_cap.isOpened():
                 has_ref_video = True
@@ -908,6 +927,8 @@ async def check_dancer_framing(
             "frame_height": h,
             "message": warnings[0] if warnings else "PERFECT: Dancer is centered and fully in frame."
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=redact_sensitive(str(e)))
 

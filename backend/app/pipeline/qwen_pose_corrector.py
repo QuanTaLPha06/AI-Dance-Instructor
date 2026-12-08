@@ -141,7 +141,12 @@ class DancePoseStandards:
 
 
 class YoloMediaPipePoseTracker:
-    """Combines YOLO Pose and MediaPipe Task Landmarkers."""
+    """
+    Combines YOLO Pose and MediaPipe Pose Landmarker (RunningMode.IMAGE).
+    Note: `hand_landmarker.task` mudra wiring is intentionally deferred out-of-scope;
+    body pose estimation uses stateless IMAGE mode for thread-safe multi-video reuse
+    with YOLO-guided +15% ROI cropping and temporal primary-dancer box tracking.
+    """
 
     def __init__(
         self,
@@ -152,8 +157,9 @@ class YoloMediaPipePoseTracker:
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         root_dir = os.path.abspath(os.path.join(base_dir, ".."))
 
-        # Find YOLO model
-        if yolo_weights_path and os.path.exists(yolo_weights_path):
+        # Preserve explicit test seam: if yolo_weights_path is explicitly provided,
+        # do NOT silently fall back to default weights when that explicit path is missing.
+        if yolo_weights_path is not None:
             self.yolo_weights_path = yolo_weights_path
         elif os.path.exists(os.path.join(base_dir, "models", "yolo26n-pose.pt")):
             self.yolo_weights_path = os.path.join(base_dir, "models", "yolo26n-pose.pt")
@@ -170,7 +176,7 @@ class YoloMediaPipePoseTracker:
         else:
             self.mp_pose_task_path = os.path.join(root_dir, "pose_landmarker_lite.task")
 
-        # Find MediaPipe hand task
+        # Hand task path kept for backward-compatible attribute inspection (wiring deferred out-of-scope)
         if mp_hand_task_path and os.path.exists(mp_hand_task_path):
             self.mp_hand_task_path = mp_hand_task_path
         elif os.path.exists(os.path.join(base_dir, "models", "hand_landmarker.task")):
@@ -180,26 +186,60 @@ class YoloMediaPipePoseTracker:
         else:
             self.mp_hand_task_path = os.path.join(root_dir, "hand_landmarker.task")
 
+        self.yolo_available = False
+        self.yolo_model = None
+        self.use_tasks_api = False
+        self.landmarker = None
+        self.pose = None
+        self._prev_bbox: Optional[List[float]] = None
+
         self._init_yolo()
         self._init_mediapipe()
 
-    def _init_yolo(self):
-        """Initializes YOLO Pose Model."""
-        self.yolo_model = None
-        if os.path.exists(self.yolo_weights_path):
+    def reset_temporal_state(self) -> None:
+        """Resets tracked primary dancer bounding box between independent video streams."""
+        self._prev_bbox = None
+
+    def close(self) -> None:
+        """Releases MediaPipe PoseLandmarker / Pose resources cleanly."""
+        if getattr(self, "landmarker", None) is not None:
             try:
-                from ultralytics import YOLO as _YOLO
-                self.yolo_model = _YOLO(self.yolo_weights_path)
-                print(f"[YOLO] Loaded YOLO Pose Model: {self.yolo_weights_path}")
-            except ImportError:
+                self.landmarker.close()
+            except Exception:
                 pass
-            except Exception as e:
-                print(f"[YOLO] Warning initializing YOLO model: {e}")
+            self.landmarker = None
+        if getattr(self, "pose", None) is not None:
+            try:
+                self.pose.close()
+            except Exception:
+                pass
+            self.pose = None
+
+    def __del__(self):
+        self.close()
+
+    def _init_yolo(self):
+        """Initializes YOLO Pose Model when weights exist on disk."""
+        self.yolo_model = None
+        self.yolo_available = False
+        if not self.yolo_weights_path or not os.path.exists(self.yolo_weights_path):
+            print(f"[YOLO] Weights not found ({self.yolo_weights_path}); YOLO disabled.")
+            return
+        try:
+            from ultralytics import YOLO as _YOLO
+            self.yolo_model = _YOLO(self.yolo_weights_path)
+            self.yolo_available = True
+            print(f"[YOLO] Loaded YOLO Pose Model: {self.yolo_weights_path}")
+        except ImportError as e:
+            print(f"[YOLO] ultralytics unavailable ({e}); YOLO disabled.")
+        except Exception as e:
+            print(f"[YOLO] Warning initializing YOLO model: {e}")
 
     def _init_mediapipe(self):
-        """Initializes MediaPipe Pose & Hand Landmarkers."""
+        """Initializes MediaPipe Pose Landmarker in RunningMode.IMAGE."""
         self.use_tasks_api = False
         self.landmarker = None
+        self.pose = None
 
         if HAS_MEDIAPIPE and os.path.exists(self.mp_pose_task_path):
             try:
@@ -219,7 +259,7 @@ class YoloMediaPipePoseTracker:
             except Exception as e:
                 print(f"[MediaPipe] Warning initializing MediaPipe Task API: {e}")
 
-        if not self.use_tasks_api and HAS_MEDIAPIPE:
+        if not self.use_tasks_api and HAS_MEDIAPIPE and hasattr(mp, "solutions"):
             try:
                 self.mp_pose = mp.solutions.pose
                 self.pose = self.mp_pose.Pose(
@@ -233,80 +273,267 @@ class YoloMediaPipePoseTracker:
                 print(f"[MediaPipe] Warning initializing MediaPipe solutions: {e}")
                 self.pose = None
 
+    @staticmethod
+    def _compute_iou(box_a: List[float], box_b: List[float]) -> float:
+        ax1, ay1, ax2, ay2 = box_a[:4]
+        bx1, by1, bx2, by2 = box_b[:4]
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        iw = max(0.0, ix2 - ix1)
+        ih = max(0.0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0.0:
+            return 0.0
+        area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+        area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+        union = area_a + area_b - inter
+        return float(inter / union) if union > 1e-6 else 0.0
+
+    def _select_primary_dancer(
+        self,
+        boxes_data: np.ndarray,
+        kpts_data: Optional[np.ndarray],
+        frame_w: int,
+        frame_h: int,
+    ) -> Tuple[List[float], float, np.ndarray]:
+        """
+        Scores candidate YOLO detections by:
+            confidence * normalized_area * center_proximity * temporal_IoU_bonus
+        to lock onto the lead dancer even in multi-person scenes.
+        """
+        best_idx = -1
+        best_score = -1.0
+        frame_area = max(float(frame_w * frame_h), 1.0)
+        half_w = max(0.5 * float(frame_w), 1.0)
+        half_h = max(0.5 * float(frame_h), 1.0)
+
+        for i in range(len(boxes_data)):
+            box = boxes_data[i]
+            x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            conf = float(box[4]) if len(box) > 4 else 0.0
+            bw = max(0.0, x2 - x1)
+            bh = max(0.0, y2 - y1)
+            if bw < 4.0 or bh < 4.0 or conf < 0.15:
+                continue
+
+            norm_area = max((bw * bh) / frame_area, 1e-4)
+            cx = 0.5 * (x1 + x2)
+            cy = 0.5 * (y1 + y2)
+            dx = (cx - half_w) / half_w
+            dy = (cy - half_h) / half_h
+            dist_norm = math.sqrt(0.5 * (dx * dx + dy * dy))
+            center_proximity = max(0.2, 1.0 - 0.5 * dist_norm)
+
+            if self._prev_bbox is not None:
+                iou = self._compute_iou([x1, y1, x2, y2], self._prev_bbox)
+                temporal_iou_bonus = 1.0 + 2.0 * iou
+            else:
+                temporal_iou_bonus = 1.0
+
+            score = conf * norm_area * center_proximity * temporal_iou_bonus
+            if score > best_score:
+                best_score = score
+                best_idx = i
+
+        if best_idx < 0:
+            return [0, 0, frame_w, frame_h], 0.0, np.zeros((17, 3), dtype=np.float32)
+
+        chosen_box = [float(v) for v in boxes_data[best_idx][:4]]
+        chosen_conf = float(boxes_data[best_idx][4]) if len(boxes_data[best_idx]) > 4 else 0.0
+        if kpts_data is not None and best_idx < len(kpts_data):
+            chosen_kpts = np.asarray(kpts_data[best_idx], dtype=np.float32)
+        else:
+            chosen_kpts = np.zeros((17, 3), dtype=np.float32)
+
+        if chosen_conf >= 0.25:
+            self._prev_bbox = chosen_box
+        return chosen_box, chosen_conf, chosen_kpts
+
+    def _run_mediapipe_on_rgb(
+        self, rgb_slice: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+        """Runs MediaPipe PoseLandmarker (IMAGE mode) on an RGB image or ROI crop."""
+        norm_2d = np.zeros((33, 2), dtype=np.float32)
+        world_3d = np.zeros((33, 3), dtype=np.float32)
+        vis = np.zeros((33,), dtype=np.float32)
+
+        if not HAS_MEDIAPIPE or rgb_slice.size == 0:
+            return norm_2d, world_3d, vis, False
+
+        if self.use_tasks_api and self.landmarker is not None:
+            try:
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_slice)
+                res = self.landmarker.detect(mp_image)
+                if res.pose_landmarks and len(res.pose_landmarks) > 0:
+                    lms = res.pose_landmarks[0]
+                    norm_2d = np.array([[lm.x, lm.y] for lm in lms], dtype=np.float32)
+                    vis = np.array([float(getattr(lm, "visibility", 1.0) or 0.0) for lm in lms], dtype=np.float32)
+                    if res.pose_world_landmarks and len(res.pose_world_landmarks) > 0:
+                        world_3d = np.array(
+                            [[lm.x, lm.y, lm.z] for lm in res.pose_world_landmarks[0]],
+                            dtype=np.float32,
+                        )
+                    else:
+                        world_3d = np.array([[lm.x, lm.y, lm.z] for lm in lms], dtype=np.float32)
+                    return norm_2d, world_3d, vis, True
+            except Exception as e:
+                print(f"[MediaPipe Task] Detection error: {e}")
+
+        elif getattr(self, "pose", None) is not None:
+            try:
+                res = self.pose.process(rgb_slice)
+                if res.pose_landmarks:
+                    lms = res.pose_landmarks.landmark
+                    norm_2d = np.array([[lm.x, lm.y] for lm in lms], dtype=np.float32)
+                    vis = np.array([float(getattr(lm, "visibility", 1.0) or 0.0) for lm in lms], dtype=np.float32)
+                    if getattr(res, "pose_world_landmarks", None):
+                        world_3d = np.array(
+                            [[lm.x, lm.y, lm.z] for lm in res.pose_world_landmarks.landmark],
+                            dtype=np.float32,
+                        )
+                    else:
+                        world_3d = np.array([[lm.x, lm.y, lm.z] for lm in lms], dtype=np.float32)
+                    return norm_2d, world_3d, vis, True
+            except Exception as e:
+                print(f"[MediaPipe Legacy] Detection error: {e}")
+
+        return norm_2d, world_3d, vis, False
+
+    @staticmethod
+    def _yolo_2d_to_pseudo_3d(
+        mp_lms_2d: np.ndarray,
+        yolo_bbox: List[float],
+        frame_w: int,
+        frame_h: int,
+    ) -> np.ndarray:
+        """
+        Converts 2D pixel keypoints from YOLO fallback into hip-centered,
+        torso-normalized pseudo-3D meter-scale coordinates (z=0, ~0.5m torso height)
+        so Procrustes and angle metrics remain scale-consistent with MediaPipe world landmarks.
+        """
+        pseudo_3d = np.zeros((33, 3), dtype=np.float32)
+        nonzero_mask = np.any(mp_lms_2d != 0, axis=1)
+        if not np.any(nonzero_mask):
+            return pseudo_3d
+
+        l_hip_ok = bool(nonzero_mask[23])
+        r_hip_ok = bool(nonzero_mask[24])
+        if l_hip_ok and r_hip_ok:
+            hip_mid = 0.5 * (mp_lms_2d[23] + mp_lms_2d[24])
+        elif l_hip_ok:
+            hip_mid = mp_lms_2d[23].copy()
+        elif r_hip_ok:
+            hip_mid = mp_lms_2d[24].copy()
+        else:
+            hip_mid = np.mean(mp_lms_2d[nonzero_mask], axis=0)
+
+        l_sh_ok = bool(nonzero_mask[11])
+        r_sh_ok = bool(nonzero_mask[12])
+        if l_sh_ok and r_sh_ok:
+            sh_mid = 0.5 * (mp_lms_2d[11] + mp_lms_2d[12])
+            torso_px = float(np.linalg.norm(sh_mid - hip_mid))
+        elif l_sh_ok:
+            torso_px = float(np.linalg.norm(mp_lms_2d[11] - hip_mid))
+        elif r_sh_ok:
+            torso_px = float(np.linalg.norm(mp_lms_2d[12] - hip_mid))
+        else:
+            torso_px = 0.0
+
+        if torso_px < 10.0:
+            bbox_h = max(0.0, float(yolo_bbox[3]) - float(yolo_bbox[1])) if len(yolo_bbox) >= 4 else 0.0
+            torso_px = 0.30 * bbox_h if bbox_h >= 20.0 else 0.25 * max(float(frame_w), float(frame_h), 1.0)
+
+        meters_per_px = 0.5 / max(torso_px, 1e-3)
+        for idx in np.where(nonzero_mask)[0]:
+            pseudo_3d[idx, 0] = (mp_lms_2d[idx, 0] - hip_mid[0]) * meters_per_px
+            pseudo_3d[idx, 1] = (mp_lms_2d[idx, 1] - hip_mid[1]) * meters_per_px
+            pseudo_3d[idx, 2] = 0.0
+        return pseudo_3d
+
     def process_image(self, bgr_img: np.ndarray) -> Dict[str, Any]:
         """
         Processes a single BGR image frame and extracts YOLO & MediaPipe poses.
+        Uses YOLO-guided +15% ROI cropping for MediaPipe with full-frame fallback.
         """
         h, w, _ = bgr_img.shape
         rgb_img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
 
-        # 1. YOLO Pose Extraction
+        # 1. YOLO Pose Extraction & Primary Dancer Selection
         yolo_kpts = np.zeros((17, 3), dtype=np.float32)
-        yolo_bbox = [0, 0, w, h]
+        yolo_bbox: List[float] = [0, 0, w, h]
         yolo_confidence = 0.0
 
         if self.yolo_model is not None:
             try:
                 results = self.yolo_model(bgr_img, verbose=False)
-                if results and len(results) > 0 and len(results[0].keypoints) > 0:
-                    kpts_data = results[0].keypoints.data.cpu().numpy()
+                if results and len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0:
                     boxes_data = results[0].boxes.data.cpu().numpy()
-                    if len(kpts_data) > 0:
-                        yolo_kpts = kpts_data[0]  # (17, 3)
-                    if len(boxes_data) > 0:
-                        yolo_bbox = boxes_data[0][:4].tolist()
-                        yolo_confidence = float(boxes_data[0][4])
+                    kpts_data = (
+                        results[0].keypoints.data.cpu().numpy()
+                        if results[0].keypoints is not None and len(results[0].keypoints) > 0
+                        else None
+                    )
+                    yolo_bbox, yolo_confidence, yolo_kpts = self._select_primary_dancer(
+                        boxes_data=boxes_data,
+                        kpts_data=kpts_data,
+                        frame_w=w,
+                        frame_h=h,
+                    )
             except Exception as e:
                 print(f"[YOLO] Extraction error: {e}")
 
-        # 2. MediaPipe Pose Extraction
+        # 2. MediaPipe Pose Extraction (YOLO +15% ROI crop first, full-frame fallback)
         mp_lms_3d = np.zeros((33, 3), dtype=np.float32)
         mp_lms_2d = np.zeros((33, 2), dtype=np.float32)
         mp_visibility = np.zeros((33,), dtype=np.float32)
         landmarks_detected = False
 
         if HAS_MEDIAPIPE:
-            if self.use_tasks_api and self.landmarker:
-                try:
-                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_img)
-                    res = self.landmarker.detect(mp_image)
-                    if res.pose_landmarks and len(res.pose_landmarks) > 0:
-                        lms = res.pose_landmarks[0]
-                        mp_lms_2d = np.array([[lm.x * w, lm.y * h] for lm in lms], dtype=np.float32)
-                        mp_visibility = np.array([getattr(lm, "visibility", 1.0) or 0.0 for lm in lms], dtype=np.float32)
-                        if res.pose_world_landmarks and len(res.pose_world_landmarks) > 0:
-                            mp_lms_3d = np.array([[lm.x, lm.y, lm.z] for lm in res.pose_world_landmarks[0]], dtype=np.float32)
-                        else:
-                            mp_lms_3d = np.array([[lm.x, lm.y, lm.z] for lm in lms], dtype=np.float32)
+            if self.yolo_model is not None and yolo_confidence >= 0.25:
+                x1, y1, x2, y2 = yolo_bbox[:4]
+                bw = max(1.0, float(x2 - x1))
+                bh = max(1.0, float(y2 - y1))
+                cx1 = max(0, int(math.floor(x1 - 0.15 * bw)))
+                cy1 = max(0, int(math.floor(y1 - 0.15 * bh)))
+                cx2 = min(w, int(math.ceil(x2 + 0.15 * bw)))
+                cy2 = min(h, int(math.ceil(y2 + 0.15 * bh)))
+                crop_w = cx2 - cx1
+                crop_h = cy2 - cy1
+                if crop_w >= 16 and crop_h >= 16:
+                    roi_rgb = np.ascontiguousarray(rgb_img[cy1:cy2, cx1:cx2])
+                    norm_2d, world_3d, vis, ok = self._run_mediapipe_on_rgb(roi_rgb)
+                    if ok:
+                        mp_lms_2d = np.column_stack(
+                            [cx1 + norm_2d[:, 0] * crop_w, cy1 + norm_2d[:, 1] * crop_h]
+                        ).astype(np.float32)
+                        mp_lms_3d = world_3d
+                        mp_visibility = vis
                         landmarks_detected = True
-                except Exception as e:
-                    print(f"[MediaPipe Task] Detection error: {e}")
 
-            elif hasattr(self, 'pose') and self.pose:
-                try:
-                    res = self.pose.process(rgb_img)
-                    if res.pose_landmarks:
-                        lms = res.pose_landmarks.landmark
-                        mp_lms_2d = np.array([[lm.x * w, lm.y * h] for lm in lms], dtype=np.float32)
-                        mp_lms_3d = np.array([[lm.x, lm.y, lm.z] for lm in lms], dtype=np.float32)
-                        mp_visibility = np.array([getattr(lm, "visibility", 1.0) or 0.0 for lm in lms], dtype=np.float32)
-                        landmarks_detected = True
-                except Exception as e:
-                    print(f"[MediaPipe Legacy] Detection error: {e}")
+            if not landmarks_detected:
+                norm_2d, world_3d, vis, ok = self._run_mediapipe_on_rgb(rgb_img)
+                if ok:
+                    mp_lms_2d = np.column_stack(
+                        [norm_2d[:, 0] * w, norm_2d[:, 1] * h]
+                    ).astype(np.float32)
+                    mp_lms_3d = world_3d
+                    mp_visibility = vis
+                    landmarks_detected = True
 
-        # Fallback from YOLO keypoints if MediaPipe missed
+        # 3. Fallback from YOLO keypoints -> hip-centered torso-normalized pseudo-3D meter scale
         if not landmarks_detected and yolo_kpts[:, :2].any():
-            # Map YOLO keypoints (17) to approximate MediaPipe landmarks
             yolo_to_mp = {
+                0: 0,
                 5: 11, 6: 12, 7: 13, 8: 14, 9: 15, 10: 16,
                 11: 23, 12: 24, 13: 25, 14: 26, 15: 27, 16: 28
             }
             for y_idx, mp_idx in yolo_to_mp.items():
-                mp_lms_2d[mp_idx] = yolo_kpts[y_idx][:2]
-                mp_visibility[mp_idx] = float(yolo_kpts[y_idx][2]) if yolo_kpts.shape[1] > 2 else yolo_confidence
+                if np.any(yolo_kpts[y_idx][:2] > 0):
+                    mp_lms_2d[mp_idx] = yolo_kpts[y_idx][:2]
+                    mp_visibility[mp_idx] = float(yolo_kpts[y_idx][2]) if yolo_kpts.shape[1] > 2 else yolo_confidence
 
-            mp_lms_3d = np.pad(mp_lms_2d / max(w, h), ((0, 0), (0, 1)), mode='constant')
-            landmarks_detected = True
+            mp_lms_3d = self._yolo_2d_to_pseudo_3d(mp_lms_2d, yolo_bbox, w, h)
+            landmarks_detected = bool(np.any(mp_lms_3d != 0))
 
         return {
             "yolo_kpts": yolo_kpts,
@@ -332,6 +559,7 @@ class KinematicDeviationAnalyzer:
         "right_knee": (24, 26, 28),
         "left_hip": (11, 23, 25),       # Shoulder -> Hip -> Knee
         "right_hip": (12, 24, 26),
+        "spine_torso": (11, 23, 27),    # Mid-Shoulder -> Mid-Hip -> Mid-Ankle
     }
 
     @staticmethod
@@ -345,6 +573,38 @@ class KinematicDeviationAnalyzer:
         cos_angle = np.dot(v1, v2) / norm_product
         cos_angle = np.clip(cos_angle, -1.0, 1.0)
         return float(np.degrees(np.arccos(cos_angle)))
+
+    @staticmethod
+    def _resolve_spine_torso_points(
+        lms_3d: np.ndarray,
+        visibility: Optional[np.ndarray] = None,
+        min_confidence: float = 0.25,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Resolves (mid_shoulder, mid_hip, mid_ankle) matching JointAnalyticsEngine."""
+        if lms_3d is None or len(lms_3d) < 29:
+            return None
+
+        def pair_point(idx_l: int, idx_r: int) -> Optional[np.ndarray]:
+            pts: List[np.ndarray] = []
+            vis_vals: List[float] = []
+            for idx in (idx_l, idx_r):
+                pt = lms_3d[idx]
+                if not np.allclose(pt, 0.0):
+                    v = float(visibility[idx]) if (visibility is not None and idx < len(visibility)) else 1.0
+                    pts.append(pt)
+                    vis_vals.append(v)
+            if not pts:
+                return None
+            if visibility is not None and float(np.mean(vis_vals)) < min_confidence:
+                return None
+            return np.mean(pts, axis=0)
+
+        mid_sh = pair_point(11, 12)
+        mid_hip = pair_point(23, 24)
+        mid_ank = pair_point(27, 28)
+        if mid_sh is None or mid_hip is None or mid_ank is None:
+            return None
+        return mid_sh, mid_hip, mid_ank
 
     @classmethod
     def analyze_pose(
@@ -364,6 +624,17 @@ class KinematicDeviationAnalyzer:
         current_angles: Dict[str, float] = {}
         uncertain_joints: List[str] = []
         for j_name, (p1, p2, p3) in cls.JOINT_DEFINITIONS.items():
+            if j_name == "spine_torso":
+                spine_pts = cls._resolve_spine_torso_points(
+                    current_lms_3d, visibility=current_visibility, min_confidence=min_confidence
+                )
+                if spine_pts is None:
+                    uncertain_joints.append(j_name)
+                    continue
+                angle = cls._calculate_angle(spine_pts[0], spine_pts[1], spine_pts[2])
+                current_angles[j_name] = round(angle, 1)
+                continue
+
             pts_zero = (
                 np.allclose(current_lms_3d[p1], 0.0)
                 or np.allclose(current_lms_3d[p2], 0.0)
@@ -387,6 +658,12 @@ class KinematicDeviationAnalyzer:
         # If a reference master dancer image was provided, extract its exact angles
         if target_lms_3d is not None and len(target_lms_3d) >= 29:
             for j_name, (p1, p2, p3) in cls.JOINT_DEFINITIONS.items():
+                if j_name == "spine_torso":
+                    ref_spine_pts = cls._resolve_spine_torso_points(target_lms_3d)
+                    if ref_spine_pts is not None:
+                        ref_angle = cls._calculate_angle(ref_spine_pts[0], ref_spine_pts[1], ref_spine_pts[2])
+                        ref_targets[j_name] = round(ref_angle, 1)
+                    continue
                 if not (np.allclose(target_lms_3d[p1], 0.0) or np.allclose(target_lms_3d[p2], 0.0) or np.allclose(target_lms_3d[p3], 0.0)):
                     ref_angle = cls._calculate_angle(target_lms_3d[p1], target_lms_3d[p2], target_lms_3d[p3])
                     ref_targets[j_name] = round(ref_angle, 1)

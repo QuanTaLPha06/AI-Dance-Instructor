@@ -4,27 +4,30 @@ Extracts musical beat timestamps using Librosa and kinematic movement peaks from
 computing the Beat Alignment Score (BAS) to evaluate how accurately the dancer moves to the musical rhythm.
 """
 
+import logging
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 import numpy as np
+
+logger = logging.getLogger("aidance.beat_tracker")
 
 
 def extract_musical_beats(audio_or_video_path: str) -> np.ndarray:
     """
     Extracts musical beat timestamps (in seconds) from audio or video using Librosa.
+    Returns an empty array cleanly if audio is missing or cannot be decoded.
     """
     try:
         import librosa
         y, sr = librosa.load(str(audio_or_video_path), sr=22050, mono=True)
         if len(y) == 0:
-            return np.asarray([], dtype=float)
+            return np.array([], dtype=np.float64)
         tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
         beat_times = librosa.frames_to_time(beat_frames, sr=sr)
-        return np.asarray(beat_times, dtype=float)
+        return np.asarray(beat_times, dtype=np.float64)
     except Exception as e:
-        # Fallback heuristic: 120 BPM regular grid if audio missing or librosa unavailable
-        print(f"[BeatTracker] Librosa audio extraction notice: {e}. Falling back to 120 BPM grid.")
-        return np.arange(0.5, 10.0, 0.5, dtype=float)
+        logger.warning("Librosa audio extraction failed for %s: %s", audio_or_video_path, e)
+        return np.array([], dtype=np.float64)
 
 
 def extract_kinematic_beats(
@@ -119,7 +122,8 @@ def compute_beat_alignment_score(
             "bas_score": 0.85,
             "matched_beats": 0,
             "total_musical_beats": 0,
-            "rhythm_score_pct": 85.0
+            "rhythm_score_pct": 85.0,
+            "mean_beat_offset_sec": 0.0,
         }
 
     if len(kinematic) == 0:
@@ -127,20 +131,26 @@ def compute_beat_alignment_score(
             "bas_score": 0.0,
             "matched_beats": 0,
             "total_musical_beats": len(musical),
-            "rhythm_score_pct": 0.0
+            "rhythm_score_pct": 0.0,
+            "mean_beat_offset_sec": 0.0,
         }
 
     matched_count = 0
+    min_offsets: List[float] = []
     for m_time in musical:
-        if np.any(np.abs(kinematic - m_time) <= tolerance_seconds):
+        min_dist = float(np.min(np.abs(kinematic - m_time)))
+        min_offsets.append(min_dist)
+        if min_dist <= tolerance_seconds:
             matched_count += 1
 
     bas = matched_count / len(musical)
     rhythm_pct = round(bas * 100.0, 1)
+    mean_offset = round(float(np.mean(min_offsets)), 4) if min_offsets else 0.0
 
     return {
         "bas_score": round(float(bas), 3),
         "matched_beats": matched_count,
         "total_musical_beats": len(musical),
-        "rhythm_score_pct": rhythm_pct
+        "rhythm_score_pct": rhythm_pct,
+        "mean_beat_offset_sec": mean_offset,
     }

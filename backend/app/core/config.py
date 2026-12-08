@@ -13,6 +13,20 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - optional in stripped environments
+    load_dotenv = None
+
+
+def _load_project_dotenv() -> None:
+    if load_dotenv is not None:
+        env_path = Path(__file__).resolve().parents[3] / ".env"
+        load_dotenv(env_path, override=False)
+
+
+_load_project_dotenv()
+
 
 class SecuritySettings(BaseModel):
     env: str = Field(default_factory=lambda: os.getenv("AIDANCE_ENV", "development").lower())
@@ -55,6 +69,24 @@ class SecuritySettings(BaseModel):
     ffmpeg_threads: int = Field(default_factory=lambda: int(os.getenv("FFMPEG_THREADS", "2")))
     ffmpeg_max_mem_mb: int = Field(default_factory=lambda: int(os.getenv("FFMPEG_MAX_MEM_MB", "1024")))
 
+    # OpenRouter LLM Coaching Integration
+    openrouter_api_key: Optional[str] = Field(default_factory=lambda: os.getenv("OPENROUTER_API_KEY"))
+    openrouter_base_url: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    )
+    openrouter_model: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+    )
+    openrouter_timeout_sec: float = Field(
+        default_factory=lambda: float(os.getenv("OPENROUTER_TIMEOUT_SEC", "15.0"))
+    )
+    openrouter_enabled: bool = Field(
+        default_factory=lambda: (
+            os.getenv("OPENROUTER_ENABLED", "false").lower() in {"1", "true", "yes"}
+            and not os.getenv("PYTEST_CURRENT_TEST")
+        )
+    )
+
     def validate_production_secrets(self) -> None:
         if self.env == "production":
             if not os.getenv("AIDANCE_JWT_SECRET") or len(self.jwt_secret) < 32:
@@ -67,12 +99,15 @@ class SecuritySettings(BaseModel):
 
 @lru_cache(maxsize=1)
 def get_settings() -> SecuritySettings:
+    _load_project_dotenv()
     return SecuritySettings()
 
 
 _REDACT_PATTERNS = [
     (re.compile(r"(sig|token|secret|password|api_key|aws_secret_access_key)=[^&\s]+", re.I), r"\1=[REDACTED]"),
     (re.compile(r"Bearer\s+[A-Za-z0-9\-_\.]+", re.I), "Bearer [REDACTED]"),
+    (re.compile(r"sk-or-v1-[A-Za-z0-9\-_]+"), "[REDACTED]"),
+    (re.compile(r"AIza[A-Za-z0-9\-_]+"), "[REDACTED]"),
     (re.compile(r"[A-Za-z]:\\[^\s\"']+"), "[INTERNAL_PATH]"),
     (re.compile(r"/(?:tmp|var|home|app|etc|data)/[^\s\"']+"), "[INTERNAL_PATH]"),
 ]

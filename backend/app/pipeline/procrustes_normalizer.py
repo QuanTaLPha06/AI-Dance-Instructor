@@ -39,6 +39,7 @@ class ProcrustesNormalizer:
         """
         Applies Orthogonal Procrustes analysis to align data2 (attempt) onto data1 (reference).
         Removes translation, scale, and rotation differences.
+        Guards against all-zero, constant, or non-finite degenerate pose matrices.
         
         Args:
             data1: Reference pose landmarks shape (N, 3)
@@ -51,9 +52,27 @@ class ProcrustesNormalizer:
         if data1.shape != data2.shape:
             raise ValueError(f"Shape mismatch in Procrustes alignment: {data1.shape} vs {data2.shape}")
 
-        # Standard scipy procrustes analysis
-        mtx1, mtx2, disparity = procrustes(data1, data2)
-        return float(disparity), mtx1, mtx2
+        d1 = np.nan_to_num(np.asarray(data1, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        d2 = np.nan_to_num(np.asarray(data2, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+
+        c1 = d1 - np.mean(d1, axis=0)
+        c2 = d2 - np.mean(d2, axis=0)
+        n1 = float(np.linalg.norm(c1))
+        n2 = float(np.linalg.norm(c2))
+
+        if len(d1) < 2 or (n1 < 1e-10 and n2 < 1e-10):
+            return 0.0, np.zeros_like(d1), np.zeros_like(d2)
+
+        if n1 < 1e-10 or n2 < 1e-10:
+            m1 = c1 / n1 if n1 >= 1e-10 else np.zeros_like(d1)
+            m2 = c2 / n2 if n2 >= 1e-10 else np.zeros_like(d2)
+            return 1.0, m1, m2
+
+        try:
+            mtx1, mtx2, disparity = procrustes(d1, d2)
+            return float(disparity), mtx1, mtx2
+        except ValueError:
+            return 1.0, c1 / n1, c2 / n2
 
     @staticmethod
     def compute_frame_by_frame_disparity(ref_seq: np.ndarray, att_seq: np.ndarray) -> np.ndarray:

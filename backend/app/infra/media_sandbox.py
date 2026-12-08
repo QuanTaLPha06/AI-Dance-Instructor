@@ -46,7 +46,7 @@ async def stream_upload_with_limit(
                 f_out.close()
                 dest.unlink(missing_ok=True)
                 raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
                     detail=f"Uploaded file exceeds maximum allowed size ({limit // (1024 * 1024)} MB).",
                 )
             f_out.write(chunk)

@@ -75,6 +75,11 @@ class DanceScoringEngine:
             fps: Video frames per second
             musical_beats: Optional musical beat timestamps for BAS scoring
         """
+        if len(ref_sequence) == 0 or len(att_sequence) == 0:
+            raise ValueError("Reference and attempt pose sequences must be non-empty.")
+        if fps <= 0 or not np.isfinite(fps):
+            fps = 30.0
+
         profile: GenreProfile = get_genre_profile(genre_key)
 
         # 1. Pose Quality Confidence Gating
@@ -84,15 +89,21 @@ class DanceScoringEngine:
         ref_angles_dict = JointAnalyticsEngine.compute_sequence_joint_angles(ref_sequence)
         att_angles_dict = JointAnalyticsEngine.compute_sequence_joint_angles(att_sequence)
 
-        joint_names = profile.key_joints if profile.key_joints else list(ref_angles_dict.keys())
-        ref_matrix = np.column_stack([ref_angles_dict[j] for j in joint_names if j in ref_angles_dict])
-        att_matrix = np.column_stack([att_angles_dict[j] for j in joint_names if j in att_angles_dict])
+        joint_names = [
+            j for j in (profile.key_joints if profile.key_joints else list(ref_angles_dict.keys()))
+            if j in ref_angles_dict and j in att_angles_dict
+        ]
+        if not joint_names:
+            joint_names = list(ref_angles_dict.keys())
+        ref_matrix = np.column_stack([ref_angles_dict[j] for j in joint_names])
+        att_matrix = np.column_stack([att_angles_dict[j] for j in joint_names])
 
         # 3. Soft-DTW Temporal Alignment
         dtw_dist, path, warped_att_matrix = DTWAlignerEngine.align_joint_trajectories(ref_matrix, att_matrix)
         time_lags = DTWAlignerEngine.calculate_temporal_phase_lag(path, fps=fps)
 
-        mean_dtw_err = dtw_dist / (len(ref_matrix) + 1e-8)
+        feature_dim = max(int(ref_matrix.shape[1]) if ref_matrix.ndim == 2 else 1, 1)
+        mean_dtw_err = dtw_dist / (max(len(path), 1) * np.sqrt(feature_dim))
         dtw_rhythm_score = float(np.clip(100.0 * np.exp(-0.05 * mean_dtw_err), 0.0, 100.0))
 
         # 4. Beat Alignment Score (BAS from Nitrya-AI)
@@ -114,16 +125,20 @@ class DanceScoringEngine:
 
         joint_errors = np.array(list(mean_joint_deviations.values()))
         exceeded_errors = np.maximum(0.0, joint_errors - profile.joint_tolerance_degrees)
-        joint_score = float(np.clip(100.0 - (np.mean(exceeded_errors) * 3.0), 0.0, 100.0))
+        joint_score = float(np.clip(100.0 - (np.mean(exceeded_errors) * 3.0), 0.0, 100.0)) if len(exceeded_errors) else 0.0
 
-        # 6. Procrustes Spatial Pose Alignment
+        # 6. Procrustes Spatial Pose Alignment (skip both-zero undetected pairs; guard degenerate poses)
         spatial_disparities = []
         for r_idx, a_idx in path:
             if a_idx < len(att_sequence) and r_idx < len(ref_sequence):
-                disp, _, _ = ProcrustesNormalizer.align_poses_3d(ref_sequence[r_idx], att_sequence[a_idx])
+                ref_pose = ref_sequence[r_idx]
+                att_pose = att_sequence[a_idx]
+                if not np.any(ref_pose != 0) and not np.any(att_pose != 0):
+                    continue
+                disp, _, _ = ProcrustesNormalizer.align_poses_3d(ref_pose, att_pose)
                 spatial_disparities.append(disp)
 
-        mean_spatial_disp = np.mean(spatial_disparities) if spatial_disparities else 0.5
+        mean_spatial_disp = float(np.mean(spatial_disparities)) if spatial_disparities else 0.5
         spatial_score = float(np.clip(100.0 * (1.0 - mean_spatial_disp * profile.keyframe_strictness), 0.0, 100.0))
 
         # 7. Weighted Overall Score

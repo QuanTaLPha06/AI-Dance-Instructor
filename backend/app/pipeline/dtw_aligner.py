@@ -26,18 +26,26 @@ class DTWAlignerEngine:
             warp_path: List of (index_ref, index_att) matching pairs
         """
         # Ensure 2D shape (T, D)
+        ref_matrix = np.asarray(ref_matrix, dtype=np.float64)
+        att_matrix = np.asarray(att_matrix, dtype=np.float64)
         if ref_matrix.ndim == 1:
             ref_matrix = ref_matrix[:, np.newaxis]
         if att_matrix.ndim == 1:
             att_matrix = att_matrix[:, np.newaxis]
 
+        ref_matrix = np.nan_to_num(ref_matrix, nan=0.0, posinf=0.0, neginf=0.0)
+        att_matrix = np.nan_to_num(att_matrix, nan=0.0, posinf=0.0, neginf=0.0)
+
+        T_ref = len(ref_matrix)
+        D = ref_matrix.shape[1] if ref_matrix.ndim == 2 else 1
+        if T_ref == 0 or len(att_matrix) == 0:
+            return 0.0, [], np.zeros((T_ref, D), dtype=np.float64)
+
         # Compute FastDTW path using Euclidean distance
         distance, path = fastdtw(ref_matrix, att_matrix, dist=euclidean)
 
         # Build warped attempt matrix aligned to reference timeline length T_ref
-        T_ref = len(ref_matrix)
-        D = ref_matrix.shape[1]
-        warped_attempt = np.zeros((T_ref, D))
+        warped_attempt = np.zeros((T_ref, D), dtype=np.float64)
         
         # Aggregate matched attempt frames for each reference frame
         ref_to_att_map: Dict[int, List[int]] = {}
@@ -63,6 +71,8 @@ class DTWAlignerEngine:
         """
         if not path:
             return np.array([])
+        if fps <= 0 or not np.isfinite(fps):
+            fps = 30.0
             
         ref_indices = np.array([p[0] for p in path])
         att_indices = np.array([p[1] for p in path])

@@ -30,6 +30,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -117,6 +118,22 @@ JOINT_LANDMARK_INDEX: Dict[str, int] = {
 }
 
 
+def _drain_stderr_bounded(pipe: Any, lines: deque[str]) -> None:
+    """Drains a subprocess stderr pipe in a daemon thread into a bounded buffer to prevent pipe deadlock."""
+    if pipe is None:
+        return
+    try:
+        for raw_line in iter(pipe.readline, b""):
+            lines.append(raw_line.decode("utf-8", errors="ignore").rstrip("\r\n"))
+    except Exception:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
 class _SequentialVideoDecoder:
     """
     Streams BGR24 frames sequentially from FFmpeg stdout pipe in O(1) RAM,
@@ -144,7 +161,7 @@ class _SequentialVideoDecoder:
             "-f", "rawvideo",
             "pipe:1",
         ]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def get_frame_at_time(self, timestamp_sec: float) -> np.ndarray:
         target_idx = max(0, int(round(timestamp_sec * self.fps)))
@@ -165,13 +182,23 @@ class _SequentialVideoDecoder:
 
     def close(self) -> None:
         try:
-            if self.proc.stdout:
-                self.proc.stdout.close()
-            if self.proc.stderr:
-                self.proc.stderr.close()
             if self.proc.poll() is None:
                 self.proc.terminate()
-                self.proc.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            if self.proc.stdout:
+                self.proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -508,6 +535,13 @@ class ComparisonVideoRenderer:
                 str(tmp_video_only),
             ]
             enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            enc_stderr_lines: deque[str] = deque(maxlen=100)
+            enc_stderr_thread = threading.Thread(
+                target=_drain_stderr_bounded,
+                args=(enc_proc.stderr, enc_stderr_lines),
+                daemon=True,
+            )
+            enc_stderr_thread.start()
 
             rendered_count = 0
             try:
@@ -590,15 +624,34 @@ class ComparisonVideoRenderer:
                         rendered_count += 1
 
                 enc_proc.stdin.close()
-                stderr_enc = enc_proc.stderr.read().decode("utf-8", errors="ignore") if enc_proc.stderr else ""
-                ret = enc_proc.wait(timeout=30)
+                try:
+                    ret = enc_proc.wait(timeout=30)
+                except subprocess.TimeoutExpired as exc:
+                    enc_proc.kill()
+                    enc_proc.wait(timeout=5)
+                    enc_stderr_thread.join(timeout=2.0)
+                    raise VideoRenderingError("FFmpeg video encoding timed out.") from exc
+                enc_stderr_thread.join(timeout=2.0)
+                stderr_enc = "\n".join(enc_stderr_lines)
                 if ret != 0 or not tmp_video_only.exists():
                     raise VideoRenderingError(f"FFmpeg video encoding failed: {stderr_enc.strip()}")
 
             except Exception:
+                try:
+                    if enc_proc.stdin:
+                        enc_proc.stdin.close()
+                except Exception:
+                    pass
                 if enc_proc.poll() is None:
-                    enc_proc.kill()
-                    enc_proc.wait(timeout=5)
+                    try:
+                        enc_proc.terminate()
+                        enc_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        enc_proc.kill()
+                        enc_proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                enc_stderr_thread.join(timeout=1.0)
                 raise
             finally:
                 inst_dec.close()

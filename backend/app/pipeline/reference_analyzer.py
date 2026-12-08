@@ -21,6 +21,7 @@ from typing import Optional
 import numpy as np
 from pydantic import BaseModel
 
+from app.core.config import get_settings
 from app.pipeline.beat_tracker import extract_musical_beats
 from app.pipeline.movement_segmenter import MovementSegmenter
 from app.pipeline.pose_sequence_extractor import PoseSequenceExtractor
@@ -54,7 +55,9 @@ class ReferenceAnalyzer:
         segmenter: Optional[MovementSegmenter] = None,
         validator: Optional[ReferenceValidator] = None,
     ):
-        self.preprocessor = preprocessor or VideoPreprocessor(max_duration_sec=30.0)
+        self.preprocessor = preprocessor or VideoPreprocessor(
+            max_duration_sec=get_settings().max_video_duration_sec
+        )
         self.pose_extractor = pose_extractor or PoseSequenceExtractor()
         self.segmenter = segmenter or MovementSegmenter()
         self.builder = ReferenceProfileBuilder(storage_dir=storage_dir)

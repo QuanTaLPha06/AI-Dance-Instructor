@@ -17,9 +17,11 @@ import logging
 import math
 import os
 import subprocess
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generator, Optional, Tuple
+import threading
+from typing import Any, Generator, Optional, Tuple
 
 import numpy as np
 from pydantic import BaseModel, Field
@@ -355,8 +357,27 @@ class VideoPreprocessor:
 
         frame_bytes = plan.scaled_width * plan.scaled_height * 3
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stderr_lines: deque[str] = deque(maxlen=100)
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                for raw_line in iter(proc.stderr.readline, b""):
+                    stderr_lines.append(raw_line.decode("utf-8", errors="ignore").rstrip("\r\n"))
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
 
         sample_idx = 0
+        aborted_early = False
         try:
             assert proc.stdout is not None
             while True:
@@ -374,14 +395,34 @@ class VideoPreprocessor:
                     bgr_frame=frame,
                 )
                 sample_idx += 1
+        except GeneratorExit:
+            aborted_early = True
+            raise
+        except Exception:
+            aborted_early = True
+            raise
         finally:
-            if proc.stdout:
-                proc.stdout.close()
-            stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-            if proc.stderr:
-                proc.stderr.close()
-            ret = proc.wait(timeout=15)
-            if ret != 0 and sample_idx == 0:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                ret = proc.wait(timeout=5 if aborted_early else 15)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    ret = proc.wait(timeout=2)
+                except Exception:
+                    ret = -1
+            stderr_thread.join(timeout=2.0)
+            stderr_out = "\n".join(stderr_lines)
+            if not aborted_early and ret != 0 and sample_idx == 0:
                 raise VideoValidationError(f"FFmpeg streaming decode failed: {stderr_out.strip()}")
 
         logger.info("video_stream_completed", extra={"sampled_frames": sample_idx})

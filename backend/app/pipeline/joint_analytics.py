@@ -5,7 +5,7 @@ Translates coordinate deltas into interpretable posture features (e.g. Araimandi
 """
 
 import numpy as np
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 # Standard MediaPipe 33 landmark index mapping
 MP_LANDMARKS = {
@@ -25,10 +25,14 @@ class JointAnalyticsEngine:
     def calculate_vector_angle_3d(v1: np.ndarray, v2: np.ndarray) -> float:
         """
         Calculates angle in degrees between two 3D vectors v1 and v2.
-        angle = arccos( (v1 . v2) / (|v1| * |v2|) )
+        Returns 0.0 if either vector is degenerate (near-zero norm).
         """
-        unit_v1 = v1 / (np.linalg.norm(v1) + 1e-8)
-        unit_v2 = v2 / (np.linalg.norm(v2) + 1e-8)
+        n1 = float(np.linalg.norm(v1))
+        n2 = float(np.linalg.norm(v2))
+        if n1 < 1e-8 or n2 < 1e-8 or not (np.isfinite(n1) and np.isfinite(n2)):
+            return 0.0
+        unit_v1 = v1 / n1
+        unit_v2 = v2 / n2
         dot_product = np.clip(np.dot(unit_v1, unit_v2), -1.0, 1.0)
         angle_rad = np.arccos(dot_product)
         return float(np.degrees(angle_rad))
@@ -43,51 +47,67 @@ class JointAnalyticsEngine:
         bc = c - b
         return cls.calculate_vector_angle_3d(ba, bc)
 
+    @staticmethod
+    def _pair_midpoint(p_left: np.ndarray, p_right: np.ndarray) -> Optional[np.ndarray]:
+        """Returns midpoint when both landmarks are present, or the single valid side if one is missing."""
+        l_ok = bool(np.linalg.norm(p_left) >= 1e-8 and np.all(np.isfinite(p_left)))
+        r_ok = bool(np.linalg.norm(p_right) >= 1e-8 and np.all(np.isfinite(p_right)))
+        if l_ok and r_ok:
+            return (p_left + p_right) / 2.0
+        if l_ok:
+            return p_left
+        if r_ok:
+            return p_right
+        return None
+
     @classmethod
     def extract_frame_joint_angles(cls, landmarks: np.ndarray) -> Dict[str, float]:
         """
         Extracts key 3D joint angles for a single frame of pose landmarks.
         landmarks: numpy array of shape (33, 3) or (N, 3)
         """
-        angles = {}
-        
+        angles: Dict[str, float] = {}
+        if landmarks is None or len(landmarks) < 29:
+            return angles
+
         # Helper point getter
         def get_pt(name: str) -> np.ndarray:
             idx = MP_LANDMARKS[name]
             return landmarks[idx]
 
+        def safe_triplet(a_name: str, b_name: str, c_name: str) -> float:
+            a, b, c = get_pt(a_name), get_pt(b_name), get_pt(c_name)
+            if (
+                np.linalg.norm(a) < 1e-8
+                or np.linalg.norm(b) < 1e-8
+                or np.linalg.norm(c) < 1e-8
+            ):
+                return 0.0
+            return cls.calculate_triplet_angle(a, b, c)
+
         try:
             # Left Knee: Left Hip -> Left Knee -> Left Ankle
-            angles["left_knee"] = cls.calculate_triplet_angle(
-                get_pt("LEFT_HIP"), get_pt("LEFT_KNEE"), get_pt("LEFT_ANKLE")
-            )
+            angles["left_knee"] = safe_triplet("LEFT_HIP", "LEFT_KNEE", "LEFT_ANKLE")
             # Right Knee: Right Hip -> Right Knee -> Right Ankle
-            angles["right_knee"] = cls.calculate_triplet_angle(
-                get_pt("RIGHT_HIP"), get_pt("RIGHT_KNEE"), get_pt("RIGHT_ANKLE")
-            )
+            angles["right_knee"] = safe_triplet("RIGHT_HIP", "RIGHT_KNEE", "RIGHT_ANKLE")
             # Left Elbow: Left Shoulder -> Left Elbow -> Left Wrist
-            angles["left_elbow"] = cls.calculate_triplet_angle(
-                get_pt("LEFT_SHOULDER"), get_pt("LEFT_ELBOW"), get_pt("LEFT_WRIST")
-            )
+            angles["left_elbow"] = safe_triplet("LEFT_SHOULDER", "LEFT_ELBOW", "LEFT_WRIST")
             # Right Elbow: Right Shoulder -> Right Elbow -> Right Wrist
-            angles["right_elbow"] = cls.calculate_triplet_angle(
-                get_pt("RIGHT_SHOULDER"), get_pt("RIGHT_ELBOW"), get_pt("RIGHT_WRIST")
-            )
+            angles["right_elbow"] = safe_triplet("RIGHT_SHOULDER", "RIGHT_ELBOW", "RIGHT_WRIST")
             # Left Hip / Torso: Left Shoulder -> Left Hip -> Left Knee
-            angles["left_hip"] = cls.calculate_triplet_angle(
-                get_pt("LEFT_SHOULDER"), get_pt("LEFT_HIP"), get_pt("LEFT_KNEE")
-            )
+            angles["left_hip"] = safe_triplet("LEFT_SHOULDER", "LEFT_HIP", "LEFT_KNEE")
             # Right Hip / Torso: Right Shoulder -> Right Hip -> Right Knee
-            angles["right_hip"] = cls.calculate_triplet_angle(
-                get_pt("RIGHT_SHOULDER"), get_pt("RIGHT_HIP"), get_pt("RIGHT_KNEE")
-            )
+            angles["right_hip"] = safe_triplet("RIGHT_SHOULDER", "RIGHT_HIP", "RIGHT_KNEE")
             # Spine / Torso Inclination (Mid-Shoulder -> Mid-Hip -> Mid-Ankle)
-            mid_shoulder = (get_pt("LEFT_SHOULDER") + get_pt("RIGHT_SHOULDER")) / 2.0
-            mid_hip = (get_pt("LEFT_HIP") + get_pt("RIGHT_HIP")) / 2.0
-            mid_ankle = (get_pt("LEFT_ANKLE") + get_pt("RIGHT_ANKLE")) / 2.0
-            angles["spine_torso"] = cls.calculate_triplet_angle(mid_shoulder, mid_hip, mid_ankle)
+            mid_shoulder = cls._pair_midpoint(get_pt("LEFT_SHOULDER"), get_pt("RIGHT_SHOULDER"))
+            mid_hip = cls._pair_midpoint(get_pt("LEFT_HIP"), get_pt("RIGHT_HIP"))
+            mid_ankle = cls._pair_midpoint(get_pt("LEFT_ANKLE"), get_pt("RIGHT_ANKLE"))
+            if mid_shoulder is not None and mid_hip is not None and mid_ankle is not None:
+                angles["spine_torso"] = cls.calculate_triplet_angle(mid_shoulder, mid_hip, mid_ankle)
+            else:
+                angles["spine_torso"] = 0.0
 
-        except Exception as e:
+        except Exception:
             # Fallback if indices out of bounds or missing
             pass
 

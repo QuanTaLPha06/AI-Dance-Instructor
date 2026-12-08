@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional
 
 import numpy as np
+from scipy.signal import savgol_filter
 
 from app.pipeline.joint_analytics import JointAnalyticsEngine
 from app.pipeline.kathak_ai_engine import KathakDataProcessor
@@ -63,10 +64,65 @@ class PoseSequenceExtractor:
         tracker: Optional[YoloMediaPipePoseTracker] = None,
         min_landmark_confidence: float = 0.25,
         max_interpolation_gap: int = 3,
+        enable_temporal_smoothing: bool = True,
     ):
         self.tracker = tracker or YoloMediaPipePoseTracker()
         self.min_landmark_confidence = min_landmark_confidence
         self.max_interpolation_gap = max_interpolation_gap
+        self.enable_temporal_smoothing = enable_temporal_smoothing
+
+    @staticmethod
+    def _smooth_contiguous_valid_runs(
+        landmarks_3d: np.ndarray,
+        landmarks_2d: np.ndarray,
+        valid_mask: np.ndarray,
+        window_length: int = 5,
+        polyorder: int = 2,
+    ) -> None:
+        """
+        Applies zero-phase Savitzky-Golay smoothing strictly across contiguous
+        valid frames (and per-landmark non-zero sub-runs) to suppress MediaPipe
+        high-frequency jitter without bleeding across occluded/invalid gaps
+        or distorting static / clean quadratic trajectories.
+        """
+        T = len(valid_mask)
+        if T < window_length:
+            return
+
+        def _smooth_array(arr: np.ndarray, start: int, end: int) -> None:
+            num_joints = arr.shape[1]
+            for j in range(num_joints):
+                sub = arr[start:end, j]
+                nz = np.any(sub != 0, axis=1)
+                k = 0
+                n = len(nz)
+                while k < n:
+                    if nz[k]:
+                        s_k = k
+                        while k < n and nz[k]:
+                            k += 1
+                        if (k - s_k) >= window_length:
+                            arr[start + s_k : start + k, j] = savgol_filter(
+                                sub[s_k:k],
+                                window_length=window_length,
+                                polyorder=polyorder,
+                                axis=0,
+                            ).astype(np.float32)
+                    else:
+                        k += 1
+
+        idx = 0
+        while idx < T:
+            if valid_mask[idx]:
+                run_start = idx
+                while idx < T and valid_mask[idx]:
+                    idx += 1
+                run_end = idx
+                if (run_end - run_start) >= window_length:
+                    _smooth_array(landmarks_3d, run_start, run_end)
+                    _smooth_array(landmarks_2d, run_start, run_end)
+            else:
+                idx += 1
 
     @staticmethod
     def _interpolate_short_gaps(
@@ -111,6 +167,9 @@ class PoseSequenceExtractor:
         """
         Consumes a streaming generator of SampledFrame objects without buffering video frames in RAM.
         """
+        if hasattr(self.tracker, "reset_temporal_state"):
+            self.tracker.reset_temporal_state()
+
         lms_3d_list: List[np.ndarray] = []
         lms_2d_list: List[np.ndarray] = []
         conf_list: List[np.ndarray] = []
@@ -159,6 +218,10 @@ class PoseSequenceExtractor:
         timestamps_sec = np.asarray(ts_list, dtype=np.float32)
         valid_frame_mask = np.asarray(valid_list, dtype=bool)
         yolo_confidences = np.asarray(yolo_conf_list, dtype=np.float32)
+
+        # Deterministically smooth valid contiguous runs (never across occluded/invalid gaps)
+        if self.enable_temporal_smoothing:
+            self._smooth_contiguous_valid_runs(landmarks_3d, landmarks_2d, valid_frame_mask)
 
         # Smooth short occlusion gaps deterministically
         interpolated_frames = self._interpolate_short_gaps(

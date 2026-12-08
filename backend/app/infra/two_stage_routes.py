@@ -30,6 +30,7 @@ from fastapi.responses import FileResponse
 from app.core.config import get_settings, redact_sensitive
 from app.core.security import safe_join, sanitize_identifier
 from app.infra.media_sandbox import stream_upload_with_limit
+from app.infra.openrouter_client import OpenRouterCoachClient, get_enabled_openrouter_client
 from app.pipeline.beat_tracker import extract_musical_beats
 from app.pipeline.comparison_video_renderer import (
     AudioMode,
@@ -96,7 +97,7 @@ def _update_job(store: Dict[str, Dict[str, Any]], job_id: str, **kwargs: Any) ->
 
 def _run_reference_job(job_id: str, video_path: Path, dancer_name: str, genre: str, notes: str) -> None:
     try:
-        pre = VideoPreprocessor(max_duration_sec=30.0)
+        pre = VideoPreprocessor(max_duration_sec=get_settings().max_video_duration_sec)
         _update_job(_REF_JOBS, job_id, status="processing", stage="preprocessing")
         probe_meta = pre.probe_and_validate(video_path)
         plan = pre.compute_sampling_plan(probe_meta)
@@ -234,7 +235,15 @@ def _run_compare_job(job_id: str, inputs: Dict[str, Any], cancel_evt: threading.
             raise RenderingCancelledError("Cancelled during comparison.")
 
         _update_job(_COMP_JOBS, job_id, stage="feedback_generation")
-        fb_report = DanceFeedbackEngine().generate_feedback(comp_report)
+        settings = get_settings()
+        coach_client: Optional[OpenRouterCoachClient] = None
+        if settings.openrouter_enabled and not os.getenv("PYTEST_CURRENT_TEST"):
+            coach_client = get_enabled_openrouter_client(settings)
+        fb_report = DanceFeedbackEngine(
+            llm_phrasing_fn=coach_client.build_phrasing_fn() if coach_client else None,
+            llm_summary_fn=coach_client.generate_session_summary if coach_client else None,
+            llm_model_name=coach_client.model if coach_client else None,
+        ).generate_feedback(comp_report)
 
         if cancel_evt.is_set():
             raise RenderingCancelledError("Cancelled during feedback generation.")

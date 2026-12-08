@@ -8,6 +8,7 @@ job timeouts, cooperative cancellation, retry support, and guaranteed temp clean
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -22,6 +23,7 @@ from fastapi import HTTPException, status
 from app.core.config import get_settings, redact_sensitive
 from app.infra.audit_logger import log_audit_event, track_resource_usage
 from app.infra.database import MetadataStore
+from app.infra.openrouter_client import OpenRouterCoachClient, get_enabled_openrouter_client
 from app.infra.storage import PrivateObjectStorage
 from app.pipeline.comparison_video_renderer import (
     AudioMode,
@@ -278,7 +280,14 @@ class HardenedPipelineCoordinator:
             precomputed_warp_path=warp_path,
             precomputed_dtw_distance=dtw_dist,
         )
-        fb_report = DanceFeedbackEngine().generate_feedback(comp_report)
+        coach_client: Optional[OpenRouterCoachClient] = None
+        if self.settings.openrouter_enabled and not os.getenv("PYTEST_CURRENT_TEST"):
+            coach_client = get_enabled_openrouter_client(self.settings)
+        fb_report = DanceFeedbackEngine(
+            llm_phrasing_fn=coach_client.build_phrasing_fn() if coach_client else None,
+            llm_summary_fn=coach_client.generate_session_summary if coach_client else None,
+            llm_model_name=coach_client.model if coach_client else None,
+        ).generate_feedback(comp_report)
 
         result_payload = {
             "comparison": comp_report.model_dump(),

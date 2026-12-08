@@ -17,6 +17,7 @@ Engineering Guarantees:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
@@ -32,6 +33,7 @@ logger = logging.getLogger("aidance.dance_feedback_engine")
 
 # Optional LLM phrasing callback: receives a validated structured payload dict and returns a coaching string.
 LLMPhrasingFn = Callable[[Dict[str, Any]], str]
+LLMSummaryFn = Callable[["DanceFeedbackReport", ComparisonReport], Optional[str]]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -85,6 +87,9 @@ class DanceFeedbackReport(BaseModel):
     movement_specific_corrections: List[MovementSpecificFeedback] = Field(default_factory=list)
     practice_recommendations: List[PracticeRecommendation] = Field(default_factory=list)
     used_llm_phrasing: bool = False
+    coach_summary: Optional[str] = None
+    llm_model_used: Optional[str] = None
+    llm_fallback_reason: Optional[str] = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -217,8 +222,15 @@ class DanceFeedbackEngine:
     Deterministic, explainable Dance Feedback Engine.
     """
 
-    def __init__(self, llm_phrasing_fn: Optional[LLMPhrasingFn] = None):
+    def __init__(
+        self,
+        llm_phrasing_fn: Optional[LLMPhrasingFn] = None,
+        llm_summary_fn: Optional[LLMSummaryFn] = None,
+        llm_model_name: Optional[str] = None,
+    ):
         self.llm_phrasing_fn = llm_phrasing_fn
+        self.llm_summary_fn = llm_summary_fn
+        self.llm_model_name = llm_model_name
 
     @staticmethod
     def _select_rule_table(genre_name: str) -> Dict[str, _JointRule]:
@@ -269,7 +281,7 @@ class DanceFeedbackEngine:
         genre_name: str,
         tolerance_deg: float,
         rule_table: Dict[str, _JointRule],
-    ) -> Tuple[FeedbackCorrectionItem, bool]:
+    ) -> FeedbackCorrectionItem:
         movement_name = self._derive_movement_name(seg, genre_name)
         rule = rule_table.get(event.joint_name, GENERIC_JOINT_RULES["spine_torso"])
 
@@ -280,29 +292,7 @@ class DanceFeedbackEngine:
             target=event.target_deg,
         )
 
-        used_llm = False
-        suggested_correction = deterministic_cue
-        if self.llm_phrasing_fn is not None:
-            payload = {
-                "movement_name": movement_name,
-                "joint_name": event.joint_name,
-                "reference_angle": event.target_deg,
-                "student_angle": event.measured_deg,
-                "angular_deviation": event.deviation_deg,
-                "severity": event.severity,
-                "confidence": event.confidence,
-                "timestamp": event.student_timestamp_sec,
-                "deterministic_cue": deterministic_cue,
-            }
-            try:
-                phrased = self.llm_phrasing_fn(payload)
-                if isinstance(phrased, str) and phrased.strip():
-                    suggested_correction = phrased.strip()
-                    used_llm = True
-            except Exception as exc:
-                logger.warning("llm_phrasing_fallback", extra={"error": str(exc)})
-
-        item = FeedbackCorrectionItem(
+        return FeedbackCorrectionItem(
             movement_name=movement_name,
             joint_name=event.joint_name,
             reference_angle=event.target_deg,
@@ -315,10 +305,53 @@ class DanceFeedbackEngine:
             timestamp=event.student_timestamp_sec,
             reference_timestamp=event.reference_timestamp_sec,
             correction_target=f"{event.target_deg:.1f}° (±{tolerance_deg:.1f}°)",
-            suggested_correction=suggested_correction,
+            suggested_correction=deterministic_cue,
             practice_recommendation=f"{rule.drill_title}: {rule.drill_instructions}",
         )
-        return item, used_llm
+
+    @staticmethod
+    def _adapt_cached_phrasing(
+        cached_entry: Tuple[str, str, str, str, str],
+        item: FeedbackCorrectionItem,
+    ) -> Optional[str]:
+        cached_text, m_old, t_old, d_old, ts_old = cached_entry
+        m_new = f"{item.student_angle:.0f}"
+        t_new = f"{item.reference_angle:.0f}"
+        d_new = f"{item.angular_deviation:.0f}"
+        ts_new = f"{item.timestamp:.1f}"
+
+        if m_new == m_old and t_new == t_old and d_new == d_old and ts_new == ts_old:
+            return cached_text
+
+        # If cached text contains no numbers at all, reuse verbatim
+        if not re.search(r"\d", cached_text):
+            return cached_text
+
+        # Require distinct old angle values to avoid ambiguous substitution
+        if len({m_old, t_old}) < 2:
+            return None
+
+        updated = cached_text
+        m_pat = re.compile(rf"(?<!\d){re.escape(m_old)}(?:\.0)?(?!\d)")
+        t_pat = re.compile(rf"(?<!\d){re.escape(t_old)}(?:\.0)?(?!\d)")
+        if not m_pat.search(updated) or not t_pat.search(updated):
+            return None
+
+        updated = m_pat.sub("__AIDANCE_M__", updated)
+        updated = t_pat.sub("__AIDANCE_T__", updated)
+
+        if d_old not in {m_old, t_old}:
+            d_pat = re.compile(rf"(?<!\d){re.escape(d_old)}(?:\.0)?(?!\d)")
+            updated = d_pat.sub("__AIDANCE_D__", updated)
+        if ts_old not in {m_old, t_old, d_old}:
+            ts_pat = re.compile(rf"(?<!\d){re.escape(ts_old)}(?!\d)")
+            updated = ts_pat.sub("__AIDANCE_TS__", updated)
+
+        updated = updated.replace("__AIDANCE_M__", m_new)
+        updated = updated.replace("__AIDANCE_T__", t_new)
+        updated = updated.replace("__AIDANCE_D__", d_new)
+        updated = updated.replace("__AIDANCE_TS__", ts_new)
+        return updated
 
     def generate_feedback(
         self,
@@ -327,6 +360,8 @@ class DanceFeedbackEngine:
     ) -> DanceFeedbackReport:
         """
         Generates deterministic, explainable feedback from a Stage 2 ComparisonReport.
+        LLM phrasing is bounded strictly to top-K immediate corrections (<= max_immediate_corrections)
+        with per-(joint_name, direction, severity) caching and a per-job circuit breaker.
         """
         genre_name = report.overall_performance.genre_applied
         profile = self._resolve_genre_profile(genre_name)
@@ -336,24 +371,23 @@ class DanceFeedbackEngine:
             s.segment_id: s for s in report.movement_specific_scores
         }
 
-        used_llm_any = False
-        all_items: List[FeedbackCorrectionItem] = []
-
-        # 1. Convert validated timestamped events into FeedbackCorrectionItems
+        # 1. Convert ALL validated timestamped events deterministically (never call LLM in this loop)
+        valid_event_items: List[Tuple[TimestampedCorrectionEvent, FeedbackCorrectionItem]] = []
         for ev in report.timestamped_correction_events:
             seg = seg_map.get(ev.segment_id) if ev.segment_id is not None else None
             # Guard: do not emit corrections for completely undetected segments
             if seg is not None and seg.valid_pair_ratio <= 0.0:
                 continue
-            item, used_llm = self._build_correction_item(
+            item = self._build_correction_item(
                 event=ev,
                 seg=seg,
                 genre_name=genre_name,
                 tolerance_deg=profile.joint_tolerance_degrees,
                 rule_table=rule_table,
             )
-            used_llm_any = used_llm_any or used_llm
-            all_items.append(item)
+            valid_event_items.append((ev, item))
+
+        all_items = [it for _, it in valid_event_items]
 
         # 2. Immediate Corrections (prioritized by severity_level, angular_deviation, confidence)
         immediate = sorted(
@@ -361,6 +395,63 @@ class DanceFeedbackEngine:
             key=lambda x: (x.severity_level, x.angular_deviation, x.confidence),
             reverse=True,
         )[:max_immediate_corrections]
+
+        # 2B. Bounded Top-K LLM Phrasing with (joint_name, direction, severity) cache & circuit breaker
+        used_llm_any = False
+        circuit_open = False
+        fallback_reason: Optional[str] = None
+        phrasing_cache: Dict[Tuple[str, str, str], Tuple[str, str, str, str, str]] = {}
+
+        if self.llm_phrasing_fn is not None and immediate:
+            for item in immediate:
+                if circuit_open:
+                    break
+                direction = "extend" if item.student_angle < item.reference_angle else "flex"
+                cache_key = (item.joint_name, direction, item.severity)
+
+                if cache_key in phrasing_cache:
+                    adapted = self._adapt_cached_phrasing(phrasing_cache[cache_key], item)
+                    if adapted:
+                        item.suggested_correction = adapted
+                        used_llm_any = True
+                    continue
+
+                payload = {
+                    "movement_name": item.movement_name,
+                    "joint_name": item.joint_name,
+                    "reference_angle": item.reference_angle,
+                    "student_angle": item.student_angle,
+                    "angular_deviation": item.angular_deviation,
+                    "severity": item.severity.lower(),
+                    "confidence": item.confidence,
+                    "timestamp": item.timestamp,
+                    "reference_timestamp": item.reference_timestamp,
+                    "genre": genre_name,
+                    "deterministic_cue": item.suggested_correction,
+                }
+                try:
+                    phrased = self.llm_phrasing_fn(payload)
+                    if isinstance(phrased, str) and phrased.strip():
+                        cleaned = phrased.strip()
+                        phrasing_cache[cache_key] = (
+                            cleaned,
+                            f"{item.student_angle:.0f}",
+                            f"{item.reference_angle:.0f}",
+                            f"{item.angular_deviation:.0f}",
+                            f"{item.timestamp:.1f}",
+                        )
+                        item.suggested_correction = cleaned
+                        used_llm_any = True
+                    else:
+                        circuit_open = True
+                        fallback_reason = "empty_or_invalid_llm_phrasing"
+                        logger.warning("llm_phrasing_fallback", extra={"reason": fallback_reason})
+                        break
+                except Exception as exc:
+                    circuit_open = True
+                    fallback_reason = f"{type(exc).__name__}: {exc}"
+                    logger.warning("llm_phrasing_fallback", extra={"error": fallback_reason})
+                    break
 
         # 3. Movement-Specific Corrections (per choreography segment)
         movement_feedbacks: List[MovementSpecificFeedback] = []
@@ -381,10 +472,7 @@ class DanceFeedbackEngine:
                 )
                 continue
 
-            seg_items = [
-                it for it, ev in zip(all_items, [e for e in report.timestamped_correction_events if (seg_map.get(e.segment_id).valid_pair_ratio > 0 if e.segment_id in seg_map else True)])
-                if ev.segment_id == seg.segment_id
-            ]
+            seg_items = [it for ev, it in valid_event_items if ev.segment_id == seg.segment_id]
             if seg_items:
                 summary = f"{len(seg_items)} correction(s) identified (similarity {seg.segment_similarity_score:.1f}%)."
             elif seg.primary_issue:
@@ -467,7 +555,7 @@ class DanceFeedbackEngine:
                 )
             )
 
-        return DanceFeedbackReport(
+        fb_report = DanceFeedbackReport(
             genre=genre_name,
             reference_profile_id=report.overall_performance.reference_profile_id,
             overall_score=report.overall_performance.overall_score,
@@ -478,3 +566,28 @@ class DanceFeedbackEngine:
             practice_recommendations=practice_recs,
             used_llm_phrasing=used_llm_any,
         )
+
+        # 5. Optional holistic session summary (at most 1 LLM call, skipped if circuit is open)
+        if self.llm_summary_fn is not None and not circuit_open:
+            try:
+                summary_text = self.llm_summary_fn(fb_report, report)
+                if isinstance(summary_text, str) and summary_text.strip():
+                    fb_report.coach_summary = summary_text.strip()
+                else:
+                    circuit_open = True
+                    if fallback_reason is None:
+                        bound_self = getattr(self.llm_summary_fn, "__self__", None)
+                        client_err = getattr(bound_self, "last_error", None) if bound_self is not None else None
+                        fallback_reason = client_err or "empty_or_invalid_llm_summary"
+            except Exception as exc:
+                circuit_open = True
+                if fallback_reason is None:
+                    fallback_reason = f"{type(exc).__name__}: {exc}"
+                logger.warning("llm_summary_fallback", extra={"error": fallback_reason})
+
+        if used_llm_any or fb_report.coach_summary is not None:
+            bound_self = getattr(self.llm_summary_fn, "__self__", None) if self.llm_summary_fn else None
+            live_model = getattr(bound_self, "model", None) if bound_self is not None else None
+            fb_report.llm_model_used = live_model or self.llm_model_name
+        fb_report.llm_fallback_reason = fallback_reason
+        return fb_report

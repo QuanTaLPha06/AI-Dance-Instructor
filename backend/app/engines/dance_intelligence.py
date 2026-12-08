@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from app.core.config import get_settings
 from app.pipeline.dtw_aligner import DTWAlignerEngine
 from app.pipeline.movement_segmenter import MovementSegmenter, SegmentationSummary
 from app.pipeline.pose_sequence_extractor import PoseSequenceExtractor, PoseSequenceResult
@@ -30,7 +31,9 @@ class DanceIntelligenceEngine:
         pose_extractor: Optional[PoseSequenceExtractor] = None,
         segmenter: Optional[MovementSegmenter] = None,
     ):
-        self.preprocessor = preprocessor or VideoPreprocessor(max_duration_sec=30.0)
+        self.preprocessor = preprocessor or VideoPreprocessor(
+            max_duration_sec=get_settings().max_video_duration_sec
+        )
         self.pose_extractor = pose_extractor or PoseSequenceExtractor()
         self.segmenter = segmenter or MovementSegmenter()
         self.profile_builder = ReferenceProfileBuilder(storage_dir=storage_dir)
