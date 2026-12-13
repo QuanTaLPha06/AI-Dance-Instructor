@@ -37,7 +37,7 @@ CANONICAL_JOINTS: Tuple[str, ...] = (
 )
 
 _NUMBER_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*(°|deg|degrees?|%|s|sec|seconds?)?",
+    r"(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(°|deg|degrees?|%|s|sec|seconds?)?",
     re.IGNORECASE,
 )
 
@@ -327,8 +327,8 @@ def validate_summary_numeric_fidelity(
             if not _numbers_match(val, all_metrics, tol=0.6):
                 return False, f"ungrounded_summary_metric:{num_str}{unit}"
         else:
-            # Allow small ordinal/count numbers 1..5 in structured prose, require match otherwise
-            if val > 5.0 or "." in num_str:
+            # Allow small positive ordinal/count numbers 1..5 in structured prose, require match otherwise
+            if val < 0.0 or val > 5.0 or "." in num_str:
                 if not _numbers_match(val, all_metrics, tol=0.6):
                     return False, f"ungrounded_summary_number:{num_str}"
 

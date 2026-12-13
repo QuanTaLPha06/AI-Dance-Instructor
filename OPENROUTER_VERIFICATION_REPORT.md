@@ -25,8 +25,8 @@ Live checks were executed with `d:\aidance\venv\Scripts\python.exe scripts/verif
 | Check / Model | Endpoint | HTTP Status | Latency (ms) | Success | Response Valid | Key / Usage Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | Auth Key Check | `GET https://openrouter.ai/api/v1/auth/key` | `200` | `48.11` (2nd probe) / `608.17` (1st probe) | Yes | N/A | Key `sk-or-v1...f57d` active (`is_free_tier: true`, `limit: null`) |
-| `google/gemini-2.0-flash-001` (configured default) | `POST https://openrouter.ai/api/v1/chat/completions` | `404` | — | No | No | `http_404:google/gemini-2.0-flash-001 is no longer available on OpenRouter: no provider serves this model anymore.` |
-| `openai/gpt-4o-mini` (verified fallback) | `POST https://openrouter.ai/api/v1/chat/completions` | `200` | `1680.02` | Yes | **Yes** | `prompt_tokens: 201`, `completion_tokens: 31`, `total_tokens: 232`, `cost: $0.00004875` |
+| `google/gemini-2.0-flash-001` (original default) | `POST https://openrouter.ai/api/v1/chat/completions` | `404` | — | No | No | `http_404:google/gemini-2.0-flash-001 is no longer available on OpenRouter: no provider serves this model anymore.` |
+| `openai/gpt-4o-mini` (verified fallback & updated default) | `POST https://openrouter.ai/api/v1/chat/completions` | `200` | `1680.02` | Yes | **Yes** | `prompt_tokens: 201`, `completion_tokens: 31`, `total_tokens: 232`, `cost: $0.00004875` |
 
 ### Sample Live Coaching Outputs (`openai/gpt-4o-mini`)
 - **Single-Correction Probe Output:**
@@ -44,7 +44,7 @@ Live checks were executed with `d:\aidance\venv\Scripts\python.exe scripts/verif
     > `"Great job achieving an overall score of 76.5% with strong alignment confidence at 91.0%. Focus on correcting the left knee angle at 2.4 seconds and the right elbow angle at 1.2 seconds to enhance your movement accuracy and maintain proper posture. Keep working on your rhythm, aiming to improve your beat alignment score of 72.0% for a more cohesive performance."`
 
 ### Operational Finding on Default Model
-`google/gemini-2.0-flash-001` (currently set as default in `backend/app/core/config.py`) is no longer served on OpenRouter (`HTTP 404`). To guarantee zero disruption when `OPENROUTER_ENABLED=true` is used without an explicit `OPENROUTER_MODEL` override, `OpenRouterCoachClient` (via `get_enabled_openrouter_client()`) automatically falls back on HTTP `404` to `openai/gpt-4o-mini` (or `meta-llama/llama-3.3-70b-instruct`), promoting the working model for the remainder of the job. Setting `OPENROUTER_MODEL=openai/gpt-4o-mini` in `.env` avoids the initial 404 round-trip.
+`SecuritySettings.openrouter_model` in `backend/app/core/config.py` originally defaulted to `google/gemini-2.0-flash-001`, which failed with `HTTP 404` during live verification because no provider serves that model on OpenRouter anymore. `SecuritySettings.openrouter_model` was subsequently updated to default to `openai/gpt-4o-mini` (verified `HTTP 200`), while `OpenRouterCoachClient` retains `DEFAULT_FALLBACK_MODELS` (`openai/gpt-4o-mini`, `meta-llama/llama-3.3-70b-instruct`) for automatic `HTTP 404` resilience if a retired model ID is configured.
 
 ---
 

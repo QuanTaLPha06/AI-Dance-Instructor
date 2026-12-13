@@ -1,142 +1,147 @@
-# 🩰 AI Dance Instructor (Aidance)
+# 🩰 AiDance — AI Dance Instructor & Biomechanical Comparison Platform
 
-> **AI-Powered Real-Time Dance Assessment, Kinematic Alignment & Multimodal Feedback System**
+> **Explainable, Alignment-First Dance Assessment, 5-Level Severity Classification, Deterministic + LLM Coaching, and Synchronized MP4 Comparison Rendering**
 
-AI Dance Instructor is an advanced, full-stack AI platform designed to evaluate dance performances against reference demonstrations. It supports both **Western Freestyle / Pop** and traditional **Indian Classical (Kathak / Bharatanatyam)** dance styles using 3D pose extraction, Procrustes spatial normalization, Soft-DTW temporal alignment, joint kinematics, and audio rhythm synchronization.
+AiDance is a full-stack AI dance instruction platform built with **FastAPI**, **Next.js 16 / React 19**, **YOLO Pose**, **MediaPipe Vision**, **FastDTW**, **Librosa**, **FFmpeg**, and optional **OpenRouter** LLM coaching. It specializes in **Kathak & Indian Classical** dance alongside **Western Freestyle / Pop**.
 
 ---
 
-## 📁 Repository Organization
+## 🏗️ Three-Engine Architecture
 
-Below is the repository structure outlining what is present and where:
+1. **Dance Intelligence Engine** (`backend/app/engines/dance_intelligence.py`):
+   - Streaming FFmpeg video preprocessing & validation (`video_preprocessor.py`)
+   - YOLO primary-dancer selection + temporal IoU tracking & MediaPipe 33-landmark 3D/2D pose extraction (`pose_sequence_extractor.py`, `pose_extractor.py`, `qwen_pose_corrector.py`)
+   - Reusable compressed Reference Dance Profiles (`.json` metadata + `.npz` arrays via `reference_analyzer.py`, `reference_profile_builder.py`, `reference_validator.py`)
+   - FastDTW temporal alignment (`dtw_aligner.py`), Procrustes geometry normalization (`procrustes_normalizer.py`), and Librosa beat synchronization (`beat_tracker.py`)
+2. **Dance Criticism Engine** (`backend/app/engines/dance_criticism.py`):
+   - Movement-phase & joint-angle deviation analysis (`dance_comparison_engine.py`, `joint_analytics.py`)
+   - Confidence-aware **5-Level Severity Classification** (`severity_classifier.py`: Excellent `0–5°`, Minor `5–12°`, Moderate `12–20°`, Severe `20–30°`, Critical `>30°`) with hysteresis and occlusion gating
+   - Deterministic 3-category coaching (`dance_feedback_engine.py`: Immediate, Movement-Specific, Practice Recommendations) with optional OpenRouter phrasing (`openrouter_client.py`)
+3. **Visual Correction Engine** (`backend/app/engines/visual_correction.py`):
+   - Synchronized MP4 comparison rendering (`comparison_video_renderer.py`) using FFmpeg, OpenCV, and Pillow across `detailed_analysis`, `overlay`, and `side_by_side` profiles with cooperative cancellation and retention cleanup
 
-```
-.
-├── backend/                               # FastAPI Accuracy Core Engine & REST API
+---
+
+## ✨ Key Features
+
+- **Two-Stage 6-Screen Studio** (`frontend/src/components/two-stage/`):
+  1. Instructor Video Upload (30s max, live upload progress)
+  2. Reference Analysis (pose extraction, movement segmentation, beat sync, `REFERENCE_READY`)
+  3. Student Performance Upload / Recording
+  4. Live Backend Job Status (cancellation & retry)
+  5. Results Dashboard (overall, spatial, joint, rhythm, temporal scores + 5-level joint criticality)
+  6. Synchronized Comparison Video Playback & MP4 Download
+- **Preserved Classic Modes** (`frontend/src/app/page.tsx`, `useMediaPipe.ts`): Live Camera Pose Guard, Single-Stance Photo Evaluation (`Qwen/Qwen-Image-Edit-2511`), and Classic Video Corrector.
+- **Production Security & Sandboxing** (`backend/app/infra/`):
+  - FastAPI `lifespan` startup secret & PostgreSQL DSN enforcement (`AIDANCE_ENV=production`)
+  - JWT auth, per-user IDOR ownership checks, HMAC-signed download URLs, rate limiting, idempotency, path-traversal/SSRF guards, and FFmpeg sandboxing (`-protocol_whitelist file,pipe`, `-nostdin`, thread caps, timeouts)
+
+---
+
+## 📁 Repository Structure
+
+```text
+d:\aidance\
+├── backend/
 │   ├── app/
-│   │   ├── main.py                        # FastAPI entry point & API endpoints
-│   │   ├── tasks.py                       # Background processing tasks
-│   │   ├── core/
-│   │   │   └── genre_configs.py          # Weighting profiles (Western vs. Indian Classical)
-│   │   └── pipeline/
-│   │       ├── pose_extractor.py          # MediaPipe / YOLO 3D landmark extraction
-│   │       ├── procrustes_normalizer.py   # Spatial Procrustes 3D scale, rotation & translation invariance
-│   │       ├── dtw_aligner.py             # Soft-DTW temporal trajectory alignment
-│   │       ├── joint_analytics.py         # Kinematic joint angle calculation (e.g., Araimandi 90° bend)
-│   │       ├── audio_analytics.py         # Librosa beat tracking & rhythm analytics
-│   │       ├── audio_processor.py         # Audio extraction & spectral processing
-│   │       ├── scoring_engine.py          # Multi-genre weighted scoring engine
-│   │       ├── kathak_ai_engine.py        # Kathak BiLSTM sequence classification & mudra evaluation
-│   │       ├── kathak_multimodal_extractor.py # Multimodal pose + hand + audio extraction
-│   │       ├── download_and_build_kathak_dataset.py # YouTube video dataset pipeline script
-│   │       ├── train_kathak_model.py      # LSTM/BiLSTM model training pipeline
-│   │       └── wham_adapter.py            # WHAM 3D mesh adapter integration
-│   ├── tests/                             # Pytest test suite
-│   │   ├── test_accuracy_core.py          # 3D Procrustes, DTW, and Scoring tests
-│   │   └── test_kathak_ai.py             # Kathak model and classification tests
-│   └── requirements.txt                   # Python backend dependencies
-│
-├── frontend/                              # Next.js 16 Client PWA Web Application
+│   │   ├── main.py                     # FastAPI entry point, lifespan, CORS, core & legacy routes
+│   │   ├── core/                       # SecuritySettings (.env), JWT/SSRF/path guards, genre configs
+│   │   ├── engines/                    # DanceIntelligence, DanceCriticism, VisualCorrection facades
+│   │   ├── infra/                      # two_stage_routes, secure_routes, openrouter_client, DB/storage/pool
+│   │   └── pipeline/                   # Pose, Procrustes, DTW, beats, comparison, feedback, MP4 renderer
+│   ├── eval/                           # Annotated evaluation dataset & benchmark runner
+│   ├── models/                         # yolo26n-pose.pt, pose_landmarker_lite.task, hand_landmarker.task
+│   ├── scripts/                        # verify_openrouter.py, run_youtube_pair_eval.py
+│   ├── tests/                          # 12 pytest modules (91 tests)
+│   └── requirements.txt
+├── frontend/
 │   ├── src/
-│   │   ├── app/
-│   │   │   ├── page.tsx                   # Main dashboard, web camera recorder & score visualizer
-│   │   │   ├── layout.tsx                 # App layout configuration
-│   │   │   └── globals.css                # Styling & glassmorphism UI theme
-│   │   └── hooks/
-│   │       └── useMediaPipe.ts            # Client-side MediaPipe landmark detection hook
-│   ├── package.json                       # Next.js frontend dependencies
-│   └── tsconfig.json                      # TypeScript configuration
-│
-├── kathak_dataset/                        # Kathak Dataset & Trained AI Models
-│   ├── kathak_bilstm_trained.pt           # PyTorch trained BiLSTM model weights
-│   ├── kathak_lstm_trained_model.pt       # PyTorch trained LSTM baseline model weights
-│   ├── model_classes.json                 # Class mappings (Tatkar, Hastak Mudras, CCRT, etc.)
-│   └── processed_samples/                 # Extracted frame sequences & landmark features
-│
-├── yolo26n-pose.pt                        # YOLO pose detection model weights
-├── pose_landmarker_lite.task              # MediaPipe Pose Landmarker task bundle
-├── hand_landmarker.task                   # MediaPipe Hand Landmarker task bundle
-└── README.md                              # Project documentation
+│   │   ├── app/                        # Next.js 16 App Router (page.tsx, layout.tsx, globals.css)
+│   │   ├── components/two-stage/       # 6-screen Two-Stage Studio UI components
+│   │   ├── hooks/useMediaPipe.ts       # Client-side MediaPipe framing diagnostics
+│   │   ├── lib/twoStageApi.ts          # Typed API client & progress/cancel/retry helpers
+│   │   └── types/twoStage.ts           # TypeScript contracts matching backend schemas
+│   ├── tests/twoStageApi.test.ts       # Frontend API client & contract tests
+│   └── API_CONTRACTS.md
+├── AUDIT_REPORT.md                     # End-to-end codebase audit & regression evidence
+├── CODEBASE_ANALYSIS.md                # Architecture & math engine reference
+├── OPENROUTER_VERIFICATION_REPORT.md   # Live OpenRouter API verification results
+├── PRODUCTION_DEPLOYMENT.md            # Production env vars & security controls
+├── PROJECT_ANALYSIS_REPORT.md          # Full project analysis & hardening summary
+├── PROJECT_ROADMAP.md                  # Built vs. remaining work & future scope
+└── YOUTUBE_COMPARISON_REPORT.md        # Baseline vs. improved YouTube Kathak pair benchmark
 ```
 
 ---
 
-## ⚡ Core Features & Capabilities
+## 🚀 Quick Start
 
-1. **3D Spatial Procrustes Normalization**: Achieves scale, rotation, and translation invariance to accurately compare dancers regardless of camera distance or angle.
-2. **Soft-DTW Temporal Alignment**: Dynamically warps time series trajectories to compare movements performed at different tempos or speeds.
-3. **Kinematic Joint Angle Analytics**: Monitors precise angular movements (such as knee bend angles for *Araimandi* and arm positions for *Hastak* mudras).
-4. **Multimodal Audio Rhythm Sync**: Analyzes audio beat alignments using Librosa to calculate rhythm scores.
-5. **Kathak AI Engine**: Trained LSTM/BiLSTM deep learning model to classify Kathak dance movements (*Tatkar*, *Hastak*, etc.).
-6. **Real-time Client Interface**: Next.js 16 PWA interface with MediaPipe Web Vision API overlay for webcam feed recording and feedback.
+### Prerequisites
+- **Python 3.11+**
+- **Node.js 18+** & **npm**
+- **FFmpeg & FFprobe** on `PATH`
 
----
+### 1. Backend Setup
+```powershell
+cd d:\aidance
+.\venv\Scripts\Activate.ps1
+pip install -r backend\requirements.txt
 
-## 🚀 Quick Start Guide
-
-### 1. Prerequisites
-- Python 3.11+
-- Node.js 18+ & npm
-
----
-
-### 2. Backend Setup & Run
-
-```bash
-# Navigate to backend
 cd backend
-
-# Create virtual environment (if not created)
-python -m venv ../venv
-
-# Activate virtual environment
-# Windows:
-..\venv\Scripts\activate
-# Linux/macOS:
-source ../venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run Pytest test suite to verify installation
-python -m pytest
-
-# Start FastAPI server
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-FastAPI server runs at `http://localhost:8000`. API docs available at `http://localhost:8000/docs`.
-
----
-
-### 3. Frontend Setup & Run
-
-```bash
-# Navigate to frontend
-cd frontend
-
-# Install dependencies
+### 2. Frontend Setup
+```powershell
+cd d:\aidance\frontend
 npm install
-
-# Run Next.js development server
 npm run dev
 ```
+Open `http://localhost:3000`.
 
-Frontend application runs at `http://localhost:3000`.
-
----
-
-## 🧪 Testing
-
-To execute full unit and integration test coverage:
-
-```bash
-cd backend
-..\venv\Scripts\python.exe -m pytest
+### 3. Optional OpenRouter Coaching Configuration
+Set in `d:\aidance\.env` (never commit `.env`):
+```env
+OPENROUTER_ENABLED=true
+OPENROUTER_API_KEY=your_openrouter_key
+OPENROUTER_MODEL=openai/gpt-4o-mini
 ```
+When `OPENROUTER_ENABLED=false` (default) or an external call fails, `DanceFeedbackEngine` falls back cleanly to deterministic biomechanical coaching.
 
 ---
 
-## 🤝 Remote Repository
+## 🧪 Verification & Benchmarks
 
-- **GitHub Repository**: [QuanTaLPha06/AI-Dance-Instructor](https://github.com/QuanTaLPha06/AI-Dance-Instructor.git)
+- **Backend Test Suite**:
+  ```powershell
+  cd d:\aidance\backend
+  ..\venv\Scripts\python.exe -m pytest tests/ -v
+  ```
+  *Verified: **91 passed, 0 failed** across 12 test modules.*
+- **Synthetic Evaluation Benchmark**:
+  ```powershell
+  cd d:\aidance\backend
+  ..\venv\Scripts\python.exe -m eval.run_evaluation
+  ```
+  *Verified: **6/6 pairs**, `severity_macro_f1 = 1.0`, `feedback_correctness_rate = 1.0`, `occlusion_false_positive_rate = 0.0`.*
+- **Frontend Verification**:
+  ```powershell
+  cd d:\aidance\frontend
+  npm test
+  npx tsc --noEmit
+  npx next build --webpack
+  ```
+  *Verified: **5/5 tests passed**, 0 TypeScript errors, clean production build.*
+
+---
+
+## 📚 Documentation
+
+- [Codebase Analysis](CODEBASE_ANALYSIS.md)
+- [Production Deployment & Security Guide](PRODUCTION_DEPLOYMENT.md)
+- [Project Status & Roadmap](PROJECT_ROADMAP.md)
+- [System Audit Report](AUDIT_REPORT.md)
+- [Project Analysis Report](PROJECT_ANALYSIS_REPORT.md)
+- [OpenRouter Verification Report](OPENROUTER_VERIFICATION_REPORT.md)
+- [YouTube Comparison Report](YOUTUBE_COMPARISON_REPORT.md)
+- [Frontend API Contracts](frontend/API_CONTRACTS.md)

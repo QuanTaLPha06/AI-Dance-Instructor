@@ -47,7 +47,7 @@ from app.pipeline.dance_comparison_engine import (
     TemporalAlignmentMetrics,
     TimestampedCorrectionEvent,
 )
-from app.pipeline.dance_feedback_engine import DanceFeedbackEngine
+from app.pipeline.dance_feedback_engine import DanceFeedbackEngine, FeedbackCorrectionItem
 
 
 def _mock_response(status_code: int = 200, json_data: Any = None, text: str = "") -> MagicMock:
@@ -608,3 +608,94 @@ def test_dance_criticism_engine_respects_pytest_suppression_and_accepts_injected
         assert fb.llm_model_used == "mock/model"
     finally:
         get_settings.cache_clear()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Gate 2 Regression Tests (Negative Numbers & Fractional Cache Adaptation)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_negative_number_numeric_fidelity_regressions():
+    payload = {
+        "joint_name": "right_elbow",
+        "student_angle": 82.0,
+        "reference_angle": 110.0,
+        "angular_deviation": 28.0,
+        "timestamp": 1.2,
+    }
+
+    # Phrasing guard rejects negative numbers when only positive measurements are grounded
+    ok_neg_ang, reason_neg_ang = validate_phrasing_numeric_fidelity(
+        "At 1.2s, extend your right elbow from -82° to 110°.",
+        payload,
+    )
+    assert ok_neg_ang is False
+    assert reason_neg_ang is not None and "ungrounded_angle" in reason_neg_ang
+
+    ok_neg_ts, reason_neg_ts = validate_phrasing_numeric_fidelity(
+        "At -1.2s, extend your right elbow from 82° to 110°.",
+        payload,
+    )
+    assert ok_neg_ts is False
+    assert reason_neg_ts is not None and "ungrounded_timestamp" in reason_neg_ts
+
+    # Summary guard rejects negative angle (-28°) when only +28.0° is grounded,
+    # rejects ungrounded negative bare numbers, accepts negative mean_phase_lag_sec (-0.26s),
+    # and continues to accept range strings like "0.0s-3.1s" and "2-3".
+    report = _make_comparison_report(num_events=1)
+    report.temporal_alignment.mean_phase_lag_sec = -0.26
+    report.movement_specific_scores[0].student_start_time_sec = 0.0
+    report.movement_specific_scores[0].student_end_time_sec = 3.1
+    fb = DanceFeedbackEngine().generate_feedback(report)
+
+    ok_sum_neg_deg, reason_neg_deg = validate_summary_numeric_fidelity(
+        "Overall score is 74.5% with -28° deviation on right elbow.",
+        fb,
+        report,
+    )
+    assert ok_sum_neg_deg is False
+    assert reason_neg_deg is not None and "ungrounded_summary_metric" in reason_neg_deg
+
+    ok_sum_neg_bare, reason_neg_bare = validate_summary_numeric_fidelity(
+        "Overall score is 74.5% across -4 phrases.",
+        fb,
+        report,
+    )
+    assert ok_sum_neg_bare is False
+    assert reason_neg_bare is not None and "ungrounded_summary_number" in reason_neg_bare
+
+    ok_sum_valid, reason_valid = validate_summary_numeric_fidelity(
+        "Overall score is 74.5% across 2-3 phases (0.0s-3.1s), with mean phase lag of -0.26s.",
+        fb,
+        report,
+    )
+    assert ok_sum_valid is True and reason_valid is None
+
+
+def test_fractional_angle_cache_adaptation_regression():
+    cached_entry = (
+        "At 1.2s, extend your right elbow from 82.4° toward 110°.",
+        "82",
+        "110",
+        "28",
+        "1.2",
+    )
+    next_item = FeedbackCorrectionItem(
+        movement_name="Kathak Hastak Phrase #1",
+        joint_name="right_elbow",
+        reference_angle=125.0,
+        student_angle=90.1,
+        angular_deviation=34.9,
+        severity="SEVERE",
+        severity_level=3,
+        color_hex="#F97316",
+        confidence=0.92,
+        timestamp=2.4,
+        reference_timestamp=2.3,
+        correction_target="125.0° (±12.0°)",
+        suggested_correction="Extend your right elbow (90° → 125°).",
+        practice_recommendation="Right Hastak Alignment",
+    )
+
+    adapted = DanceFeedbackEngine._adapt_cached_phrasing(cached_entry, next_item)
+    assert adapted is None
+

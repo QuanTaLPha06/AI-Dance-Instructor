@@ -332,8 +332,8 @@ class DanceFeedbackEngine:
             return None
 
         updated = cached_text
-        m_pat = re.compile(rf"(?<!\d){re.escape(m_old)}(?:\.0)?(?!\d)")
-        t_pat = re.compile(rf"(?<!\d){re.escape(t_old)}(?:\.0)?(?!\d)")
+        m_pat = re.compile(rf"(?<![\d.]){re.escape(m_old)}(?:\.0)?(?!(?:\.\d|\d))")
+        t_pat = re.compile(rf"(?<![\d.]){re.escape(t_old)}(?:\.0)?(?!(?:\.\d|\d))")
         if not m_pat.search(updated) or not t_pat.search(updated):
             return None
 
@@ -341,10 +341,10 @@ class DanceFeedbackEngine:
         updated = t_pat.sub("__AIDANCE_T__", updated)
 
         if d_old not in {m_old, t_old}:
-            d_pat = re.compile(rf"(?<!\d){re.escape(d_old)}(?:\.0)?(?!\d)")
+            d_pat = re.compile(rf"(?<![\d.]){re.escape(d_old)}(?:\.0)?(?!(?:\.\d|\d))")
             updated = d_pat.sub("__AIDANCE_D__", updated)
         if ts_old not in {m_old, t_old, d_old}:
-            ts_pat = re.compile(rf"(?<!\d){re.escape(ts_old)}(?!\d)")
+            ts_pat = re.compile(rf"(?<![\d.]){re.escape(ts_old)}(?!(?:\.\d|\d))")
             updated = ts_pat.sub("__AIDANCE_TS__", updated)
 
         updated = updated.replace("__AIDANCE_M__", m_new)
