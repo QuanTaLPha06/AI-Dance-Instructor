@@ -1,6 +1,14 @@
 import type { NextConfig } from "next";
 
-const apiOrigin = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+// Server-side rewrite target keeps auth refresh cookies first-party (SameSite=Lax; HttpOnly; Secure)
+// on split Vercel + Railway/Render deployments and eliminates API CORS preflights.
+const backendTarget = (
+  process.env.BACKEND_API_URL ||
+  process.env.NEXT_PUBLIC_API_URL ||
+  ""
+).replace(/\/+$/, "");
+
+const apiOrigin = backendTarget || "http://localhost:8000";
 
 const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
@@ -38,6 +46,15 @@ const nextConfig: NextConfig = {
       {
         source: "/(.*)",
         headers: securityHeaders,
+      },
+    ];
+  },
+  async rewrites() {
+    if (!backendTarget) return [];
+    return [
+      {
+        source: "/api/v1/:path*",
+        destination: `${backendTarget}/api/v1/:path*`,
       },
     ];
   },

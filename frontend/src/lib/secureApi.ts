@@ -8,8 +8,14 @@ import type {
   SecureJobSummary,
 } from "../types/twoStage";
 
+// Empty string = same-origin first-party proxy via Next.js rewrites (/api/v1/:path*) on Vercel.
+// Falls back to localhost:8000 only in local development when unset.
 export const DEFAULT_API_BASE =
-  (typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_URL) || "http://localhost:8000";
+  typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_URL !== undefined
+    ? process.env.NEXT_PUBLIC_API_URL.replace(/\/+$/, "")
+    : typeof process !== "undefined" && process.env.NODE_ENV === "production"
+    ? ""
+    : "http://localhost:8000";
 
 const TOKEN_STORAGE_KEY = "aidance_access_token";
 
