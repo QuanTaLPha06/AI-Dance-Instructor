@@ -26,18 +26,14 @@ export function Screen5ResultsDashboard({
   const rhythm = comparison.rhythm_alignment;
   const temporal = comparison.temporal_alignment;
 
-  // Joint accuracy derived directly from joint_specific_errors or overall movement score
+  // Use backend-calibrated joint_similarity_score (never fabricate 100 - avg(deg) — Audit P1-16)
+  const jointStats = comparison.joint_angle_deviations || [];
   const jointAccuracyDisplay =
-    comparison.joint_specific_errors.length === 0
-      ? Math.min(100, Math.round(perf.movement_accuracy_score))
-      : Math.max(
-          0,
-          Math.round(
-            100 -
-              comparison.joint_specific_errors.reduce((acc, e) => acc + e.mean_deviation_deg, 0) /
-                comparison.joint_specific_errors.length
-          )
-        );
+    jointStats.length > 0
+      ? Math.round(
+          jointStats.reduce((acc, j) => acc + j.joint_similarity_score, 0) / jointStats.length
+        )
+      : Math.min(100, Math.round(perf.movement_accuracy_score));
 
   return (
     <section className="flex flex-col gap-6">
@@ -134,6 +130,15 @@ export function Screen5ResultsDashboard({
               </span>
             ))}
           </div>
+          {feedback.coach_summary && (
+            <div className="p-4 rounded-2xl bg-black/35 border border-amber-500/20 text-xs text-amber-100/90 space-y-1">
+              <div className="flex items-center justify-between font-mono text-[10px] text-amber-300/80">
+                <span>COACH SUMMARY</span>
+                {feedback.llm_model_used && <span>{feedback.llm_model_used}</span>}
+              </div>
+              <p>{feedback.coach_summary}</p>
+            </div>
+          )}
         </div>
       </div>
 

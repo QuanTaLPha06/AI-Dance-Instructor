@@ -7,9 +7,11 @@ suppresses automatic runtime wiring whenever `PYTEST_CURRENT_TEST` is set.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -364,10 +366,26 @@ class OpenRouterCoachClient:
         self.base_url = raw_base.rstrip("/")
         self.model = model if model is not None else settings.openrouter_model
         self.timeout_sec = float(timeout_sec if timeout_sec is not None else settings.openrouter_timeout_sec)
-        self.session = session or requests.Session()
+        self._explicit_session = session
+        self._thread_local = threading.local()
         self.fallback_models: Tuple[str, ...] = tuple(fallback_models or ())
         self.last_error: Optional[str] = None
         self.last_usage: Optional[Dict[str, Any]] = None
+
+    @property
+    def session(self) -> requests.Session:
+        """Thread-local requests.Session so concurrent workers never share mutable connection state."""
+        if self._explicit_session is not None:
+            return self._explicit_session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._thread_local.session = sess
+        return sess
+
+    @session.setter
+    def session(self, value: requests.Session) -> None:
+        self._explicit_session = value
 
     @property
     def masked_key(self) -> str:
@@ -678,6 +696,100 @@ class OpenRouterCoachClient:
                 raise
 
         return _fn
+
+    def generate_batched_coaching(
+        self,
+        items_payload: List[Dict[str, Any]],
+        feedback: "DanceFeedbackReport",
+        comparison: "ComparisonReport",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Consolidates all correction phrasing AND the holistic session summary into
+        1 structured JSON LLM call per job (replaces 9x sequential calls — fixes P1-19).
+        Every returned string is individually validated with numeric-fidelity guards;
+        any invalid item falls back cleanly to its deterministic cue.
+        """
+        if not self.is_configured():
+            self.last_error = "openrouter_api_key_unset"
+            return None
+
+        op = comparison.overall_performance
+        ra = comparison.rhythm_alignment
+        bo = comparison.body_orientation
+        compact_items = [
+            {
+                "index": p["index"],
+                "joint": p["joint_name"],
+                "movement": p["movement_name"],
+                "student_deg": p["student_angle"],
+                "target_deg": p["reference_angle"],
+                "dev_deg": p["angular_deviation"],
+                "severity": p["severity"],
+                "time_s": p["timestamp"],
+                "cue": p["deterministic_cue"],
+            }
+            for p in items_payload
+        ]
+        system_prompt = (
+            "You are an expert dance coach. Respond ONLY with a valid JSON object matching:\n"
+            '{"corrections": {"0": "..."}, "summary": "..."}\n'
+            "Rules: (1) Keep every number exact (do not invent percentages or angles). "
+            "(2) Refer only to each item's joint_name in its correction sentence (<=32 words). "
+            "(3) Summary must be 2-3 concise sentences grounded solely in provided metrics."
+        )
+        user_prompt = json.dumps(
+            {
+                "genre": feedback.genre,
+                "overall_score": round(op.overall_score, 1),
+                "movement_accuracy_score": round(op.movement_accuracy_score, 1),
+                "alignment_confidence_score": round(op.alignment_confidence_score, 1),
+                "rhythm_score": round(ra.rhythm_score, 1),
+                "torso_facing_error_deg": round(bo.mean_torso_facing_error_deg, 1),
+                "torso_lean_error_deg": round(bo.mean_torso_lean_error_deg, 1),
+                "items": compact_items,
+            }
+        )
+        try:
+            _, _, raw_content, _ = self._chat_completion(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                max_tokens=700,
+                temperature=0.2,
+            )
+            cleaned = raw_content.strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+            parsed = json.loads(cleaned)
+            if not isinstance(parsed, dict):
+                self.last_error = "batch_invalid_json_type"
+                return None
+
+            valid_corrections: Dict[str, str] = {}
+            raw_corrs = parsed.get("corrections") or {}
+            if isinstance(raw_corrs, dict):
+                for p in items_payload:
+                    key = str(p["index"])
+                    cand = raw_corrs.get(key)
+                    if isinstance(cand, str):
+                        ok, _ = validate_phrasing_numeric_fidelity(cand, p)
+                        if ok:
+                            valid_corrections[key] = cand.strip()
+
+            valid_summary: Optional[str] = None
+            raw_sum = parsed.get("summary")
+            if isinstance(raw_sum, str):
+                ok_s, _ = validate_summary_numeric_fidelity(raw_sum, feedback, comparison)
+                if ok_s:
+                    valid_summary = raw_sum.strip()
+
+            self.last_error = None
+            return {"corrections": valid_corrections, "summary": valid_summary}
+        except Exception as exc:
+            self.last_error = f"batch_error:{redact_sensitive(str(exc))}"
+            logger.warning("openrouter_batch_fallback", extra={"reason": self.last_error})
+            return None
 
     def generate_session_summary(
         self,

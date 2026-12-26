@@ -20,6 +20,69 @@ from fastapi import HTTPException, UploadFile, status
 from app.core.config import get_settings
 from app.pipeline.video_preprocessor import VideoPreprocessor, VideoProbeMetadata, VideoValidationError
 
+# Interim Pillow decompression-bomb guard (CVE-2026-137940 mitigation until patched wheel lands)
+try:
+    from PIL import Image as _PILImage
+
+    _PILImage.MAX_IMAGE_PIXELS = 25_000_000  # ~5000x5000 max decoded image
+except ImportError:  # pragma: no cover
+    pass
+
+
+_IMAGE_MAGIC_SIGNATURES = (
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"BM", "image/bmp"),
+)
+
+MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def validate_image_magic_bytes(data: bytes) -> str:
+    """Validates raw image upload bytes against known image magic headers."""
+    if not data:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded image is empty.")
+    for sig, mime in _IMAGE_MAGIC_SIGNATURES:
+        if data.startswith(sig):
+            return mime
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Unsupported or invalid image format. Allowed: JPEG, PNG, WEBP, GIF, BMP.",
+    )
+
+
+async def read_upload_bytes_with_limit(
+    upload_file: UploadFile,
+    max_bytes: int = MAX_IMAGE_UPLOAD_BYTES,
+    chunk_size: int = 256 * 1024,
+    validate_image: bool = False,
+) -> bytes:
+    """
+    Reads an untrusted UploadFile in bounded chunks, aborting immediately with 413
+    if the upload exceeds max_bytes (prevents unbounded RAM DoS).
+    """
+    buf = bytearray()
+    while True:
+        chunk = await upload_file.read(chunk_size)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
+                detail=f"Uploaded file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).",
+            )
+        buf.extend(chunk)
+    data = bytes(buf)
+    if not data:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
+    if validate_image:
+        validate_image_magic_bytes(data)
+    return data
+
 
 async def stream_upload_with_limit(
     upload_file: UploadFile,

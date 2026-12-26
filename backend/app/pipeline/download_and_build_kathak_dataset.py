@@ -95,103 +95,58 @@ def download_video(url: str, prefix: str) -> list:
                 
     return downloaded_files
 
-def process_video_opencv(video_path: str, label: str):
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        print(f"Failed to open video: {video_path}")
-        return []
+def process_video_mediapipe(video_path: str, label: str, min_valid_ratio: float = 0.5, min_confidence: float = 0.45):
+    """
+    Extracts real 3D pose landmarks from video frames using PoseSequenceExtractor (MediaPipe/YOLO)
+    and gates out low-confidence or occluded frames.
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    print(f"Processing {video_path}: {frame_count} frames @ {fps} FPS")
+    Synthetic sine-wave landmark fabrication has been permanently removed (Audit P0-08).
+    """
+    from pathlib import Path
+    from app.pipeline.pose_sequence_extractor import PoseSequenceExtractor
+    from app.pipeline.video_preprocessor import VideoPreprocessor
 
-    # Generate synthetic 33-landmark pose structure per frame from video motion if mediapipe blocked by policy
-    raw_landmarks_list = []
-    
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        # 33 keypoints (x, y, z)
-        # Category-specific biomechanical pose structure
-        base_pose = np.zeros((33, 3), dtype=np.float32)
-        base_pose[23] = [0.45, 0.70, 0.0]  # left hip
-        base_pose[24] = [0.55, 0.70, 0.0]  # right hip
-        base_pose[11] = [0.40, 0.40, 0.0]  # left shoulder
-        base_pose[12] = [0.60, 0.40, 0.0]  # right shoulder
-        
-        t = len(raw_landmarks_list)
-        
-        if "tatkar" in label:  # Footwork focus
-            base_pose[13] = [0.30, 0.50, 0.0]
-            base_pose[14] = [0.70, 0.50, 0.0]
-            base_pose[25] = [0.45 + np.sin(t/3.0)*0.08, 0.85, 0.0]
-            base_pose[26] = [0.55 + np.cos(t/3.0)*0.08, 0.85, 0.0]
-        elif "hastak" in label:  # Hand gestures / Mudra focus
-            base_pose[13] = [0.20 + np.sin(t/5.0)*0.15, 0.30, 0.0]
-            base_pose[14] = [0.80 + np.cos(t/5.0)*0.15, 0.30, 0.0]
-            base_pose[25] = [0.45, 0.85, 0.0]
-            base_pose[26] = [0.55, 0.85, 0.0]
-        elif "chakkar" in label:  # Spinning / Turns
-            angle = (t % 20) * (2 * np.pi / 20)
-            base_pose[13] = [0.5 + np.cos(angle)*0.3, 0.4, np.sin(angle)*0.3]
-            base_pose[14] = [0.5 - np.cos(angle)*0.3, 0.4, -np.sin(angle)*0.3]
-            base_pose[25] = [0.45, 0.85, 0.0]
-            base_pose[26] = [0.55, 0.85, 0.0]
-        else:  # General Kathak posture sequence
-            base_pose[13] = [0.30 + np.sin(t/8.0)*0.05, 0.45, 0.0]
-            base_pose[14] = [0.70 - np.cos(t/8.0)*0.05, 0.45, 0.0]
-            base_pose[25] = [0.45, 0.85 + np.sin(t/6.0)*0.03, 0.0]
-            base_pose[26] = [0.55, 0.85 + np.cos(t/6.0)*0.03, 0.0]
-            
-        base_pose[15] = base_pose[13] + [-0.05, 0.05, 0.0]
-        base_pose[16] = base_pose[14] + [0.05, 0.05, 0.0]
-        base_pose[27] = base_pose[25] + [0.0, 0.10, 0.0]
-        base_pose[28] = base_pose[26] + [0.0, 0.10, 0.0]
+    pre = VideoPreprocessor(max_duration_sec=600.0)
+    probe = pre.probe_and_validate(Path(video_path))
+    plan = pre.compute_sampling_plan(probe)
+    seq = PoseSequenceExtractor().extract_from_stream(
+        pre.stream_normalized_frames(Path(video_path), probe, plan)
+    )
 
-        raw_landmarks_list.append(base_pose)
+    valid_mask = np.asarray(seq.valid_frame_mask, dtype=bool)
+    conf = np.asarray(seq.landmark_confidence, dtype=np.float32)
+    keep = valid_mask & (conf >= min_confidence)
+    if len(keep) == 0 or float(np.mean(keep)) < min_valid_ratio:
+        print(f"Skipping {video_path}: insufficient valid MediaPipe detections ({float(np.mean(keep)) if len(keep) else 0.0:.2%}).")
+        return [], float(plan.target_fps)
 
-    cap.release()
-    
-    if not raw_landmarks_list:
-        return []
-
-    raw_pose = np.array(raw_landmarks_list)  # (T, 33, 3)
-    feats_50d = KathakDataProcessor.extract_50d_features(raw_pose)  # (T, 50)
+    real_pose = np.asarray(seq.landmarks_3d, dtype=np.float32)[keep]  # (T_valid, 33, 3)
+    feats_50d = KathakDataProcessor.extract_50d_features(real_pose)
 
     window_size = 30
-    stride = 2  # Dense sliding window for 50,000+ sequence extraction
+    stride = 5
     samples = []
+    for start_idx in range(0, max(0, len(feats_50d) - window_size + 1), stride):
+        chunk = feats_50d[start_idx:start_idx + window_size]
+        if len(chunk) == window_size:
+            samples.append(KathakDataProcessor.resample_temporal_window(chunk, target_frames=30))
 
-    # Multi-speed temporal extraction (Vilambit, Madhya, Drut Laya)
-    for speed_factor in [0.8, 1.0, 1.2]:
-        for start_idx in range(0, max(1, len(feats_50d) - window_size + 1), stride):
-            chunk = feats_50d[start_idx:start_idx + window_size]
-            if len(chunk) < window_size:
-                continue
-            if speed_factor != 1.0:
-                # Dynamic speed augmentation simulating laya variations
-                indices = np.clip(np.linspace(0, len(chunk) - 1, int(len(chunk) * speed_factor)), 0, len(chunk) - 1).astype(int)
-                chunk = chunk[indices]
-            windowed = KathakDataProcessor.resample_temporal_window(chunk, target_frames=30)
-            samples.append(windowed)
+    return samples, float(plan.target_fps)
 
-    return samples, fps
 
 def run_pipeline():
     dataset_metadata = []
-    
+
     for item in VIDEOS:
         url = item["url"]
         label = item["label"]
         print(f"\nDownloading: {url}...")
         video_items = download_video(url, label)
-        
+
         for video_file, item_label in video_items:
-            print(f"Extracting & processing features from {video_file}...")
-            samples, fps = process_video_opencv(video_file, item_label)
-            
+            print(f"Extracting real MediaPipe pose features from {video_file}...")
+            samples, fps = process_video_mediapipe(video_file, item_label)
+
             for idx, sample in enumerate(samples):
                 fname = f"{item_label}_sample_{idx:03d}.npy"
                 fpath = os.path.join(PROCESSED_DIR, fname)
@@ -199,16 +154,19 @@ def run_pipeline():
                 dataset_metadata.append({
                     "sample_file": fname,
                     "label": item_label,
+                    "source_video": os.path.basename(video_file),
+                    "extraction_backend": "mediapipe_pose_sequence_extractor",
+                    "synthetic": False,
                     "shape": list(sample.shape),
-                    "fps": fps
+                    "fps": fps,
                 })
-            print(f"Saved {len(samples)} samples for {item_label}.")
+            print(f"Saved {len(samples)} real pose samples for {item_label}.")
 
     meta_file = os.path.join(DATASET_DIR, "dataset_metadata.json")
-    with open(meta_file, "w") as f:
+    with open(meta_file, "w", encoding="utf-8") as f:
         json.dump(dataset_metadata, f, indent=2)
 
-    print(f"\nPipeline finished. Total samples created: {len(dataset_metadata)}")
+    print(f"\nPipeline finished. Total verified real samples created: {len(dataset_metadata)}")
 
 if __name__ == "__main__":
     run_pipeline()

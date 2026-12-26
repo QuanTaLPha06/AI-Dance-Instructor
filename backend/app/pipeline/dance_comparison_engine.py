@@ -90,6 +90,7 @@ class JointDeviationStat(BaseModel):
     p95_deviation_deg: float
     within_tolerance_ratio: float
     valid_samples: int
+    joint_similarity_score: float = 0.0
 
 
 class TemporalAlignmentMetrics(BaseModel):
@@ -644,7 +645,9 @@ class DanceComparisonEngine:
             max_d = float(np.max(arr))
             p95_d = float(np.percentile(arr, 95))
             within_tol = float(np.mean(arr <= profile.joint_tolerance_degrees))
-            joint_penalties.append(max(0.0, mean_d - profile.joint_tolerance_degrees))
+            penalty = max(0.0, mean_d - profile.joint_tolerance_degrees)
+            joint_penalties.append(penalty)
+            calibrated_joint_sim = round(float(np.clip(100.0 - (penalty * 2.8), 0.0, 100.0)), 1)
 
             joint_stats.append(
                 JointDeviationStat(
@@ -654,6 +657,7 @@ class DanceComparisonEngine:
                     p95_deviation_deg=round(p95_d, 2),
                     within_tolerance_ratio=round(within_tol, 4),
                     valid_samples=len(diffs),
+                    joint_similarity_score=calibrated_joint_sim,
                 )
             )
 

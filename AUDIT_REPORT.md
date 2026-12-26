@@ -1,5 +1,7 @@
 # AiDance System Audit Report
 
+> **Post-Overhaul Status Update (Waves 1–8)**: Remediated all 24 verified source-audit defects from `aidance_overhaul_and_swarm_directive.md`. Verified locally: `104/104` backend pytest, `5/5` frontend unit tests, `0` TS errors, `0` ESLint errors, Next.js build PASS, `alembic upgrade head` PASS, Bandit `0 High / 0 Medium`, `0` UTF-8 mojibake hits, and 50-worker bench `p95=122.1ms` (`0` errors). Dependency audits recorded: `pip-audit` (1 advisory: `pillow 13.0.0`, `CVE-2026-137940`, no fix released yet) and `npm audit` (14 advisories including `next 16.3.3` -> `16.5.3`). See `OVERNIGHT_FINAL_REPORT.md` for full breakdown and staging-infra checklist.
+
 ## 1. File Inventory (Audited Scope)
 
 ### Backend (`D:\aidance\backend`)

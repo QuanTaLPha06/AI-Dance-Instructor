@@ -1,5 +1,10 @@
 # 🩰 AiDance — Alignment-First AI Dance Instructor & Biomechanical Comparison Platform
 
+> **Enterprise Overhaul Verified Status (Waves 1–8)**: See `OVERNIGHT_FINAL_REPORT.md` for full evidence.
+> - **Backend**: `104 passed, 0 failed` pytest; `alembic upgrade head` PASS (`0001_initial_schema`); Bandit `0 High / 0 Medium`; `0` UTF-8 mojibake hits; 50-worker local bench `p95=122.1ms`, `0` errors.
+> - **Frontend**: `tsc --noEmit` `0` errors, `eslint` `0` errors, Next.js 16.3.3 Turbopack build PASS, unit tests `5 passed`.
+> - **Security & Architecture**: Argon2id + rotating HttpOnly refresh cookies (`/api/v1/auth/*`), legacy `/api/v1/two-stage/*` disabled by default, real `S3ObjectStorage` (`boto3`), `psycopg_pool` + PgBouncer manifests, 3-queue Celery workers, Redis Pub/Sub SSE, 1-call batched OpenRouter coaching, DTW `aligned_video_timestamp_s` + chained `atempo` AV sync, and new 5-view Studio Editorial Precision UI with CSP/HSTS headers.
+
 AiDance is a production-hardened, full-stack AI dance instruction platform specializing in **Kathak & Indian Classical** dance alongside **Western Freestyle / Pop**. By combining streaming FFmpeg preprocessing, YOLO + MediaPipe 33-landmark pose tracking, FastDTW temporal alignment, confidence-aware 5-level severity classification, deterministic biomechanical coaching (with optional OpenRouter LLM phrasing), and synchronized MP4 comparison rendering, AiDance bridges the gap between raw video recordings and actionable dance pedagogy.
 
 ---

@@ -1,172 +1,106 @@
 @import "tailwindcss";
 
-@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700;800;900&family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
-
 :root {
-  --background: #090204;
-  --foreground: #fef7ee;
-  --gold-primary: #d4af37;
-  --gold-light: #fef08a;
-  --gold-dark: #8c6d1f;
-  --maroon-velvet: #19030a;
-  --maroon-rich: #270612;
-  --maroon-crimson: #6d1025;
-  --emerald-kathak: #10b981;
-  --amber-kathak: #f59e0b;
-  --ruby-error: #ef4444;
+  --canvas: #f7f6f3;
+  --surface: #ffffff;
+  --surface-subtle: #f1f0eb;
+  --border: #e5e4df;
+  --border-strong: #d0cec7;
+
+  --ink: #141619;
+  --ink-secondary: #5a5e66;
+  --ink-muted: #686d76;
+
+  --stage: #0e1013;
+  --stage-elevated: #171a1f;
+  --stage-border: #262a31;
+  --stage-ink: #f3f4f6;
+  --stage-muted: #9ca3af;
+
+  --accent: #b85038;
+  --accent-hover: #9e422c;
+  --accent-soft: #f7ebe7;
+
+  --teal: #2d6a68;
+  --teal-soft: #e6f1f0;
+  --amber: #97610f;
+  --amber-soft: #fbf3e2;
+  --crimson: #c53030;
+  --crimson-soft: #fbe9e9;
 }
 
+@theme inline {
+  --font-sans: var(--font-inter), "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), "JetBrains Mono", ui-monospace, monospace;
+}
+
+html,
 body {
-  background: radial-gradient(ellipse 80% 60% at 50% -10%, #3a0616 0%, #150209 50%, #070104 100%);
-  color: var(--foreground);
-  font-family: 'Outfit', system-ui, -apple-system, sans-serif;
-  min-height: 100vh;
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-inter), "Inter", system-ui, -apple-system, sans-serif;
   overflow-x: hidden;
 }
 
-h1, h2, h3, .font-cinzel {
-  font-family: 'Cinzel', serif;
-  letter-spacing: 0.02em;
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-.font-mono {
-  font-family: 'JetBrains Mono', monospace;
+.studio-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
 }
 
-/* Indian Classical Kathak Glass Panels - Refined with subtle inner glow */
-.kathak-glass {
-  background: linear-gradient(135deg, rgba(38, 7, 18, 0.72) 0%, rgba(20, 3, 9, 0.85) 100%);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid rgba(212, 175, 55, 0.22);
-  box-shadow: 0 16px 40px -10px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(255, 235, 170, 0.12);
+.studio-btn-primary {
+  background-color: var(--accent);
+  color: #ffffff;
+  font-weight: 500;
+  border-radius: 0.5rem;
+  transition: background-color 150ms ease, opacity 150ms ease;
 }
 
-.kathak-card {
-  background: linear-gradient(135deg, rgba(46, 9, 22, 0.65) 0%, rgba(26, 4, 12, 0.75) 100%);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(212, 175, 55, 0.18);
-  box-shadow: 0 8px 24px -6px rgba(0, 0, 0, 0.5);
+.studio-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
 }
 
-.kathak-card:hover {
-  border-color: rgba(212, 175, 55, 0.35);
+.studio-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
-/* Gold Gradient Accents */
-.text-gold-gradient {
-  background: linear-gradient(135deg, #fffbee 0%, #f3d47a 35%, #d4af37 65%, #a87920 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+.studio-btn-secondary {
+  background-color: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  font-weight: 500;
+  border-radius: 0.5rem;
+  transition: background-color 150ms ease, border-color 150ms ease;
 }
 
-.text-gold-bright {
-  background: linear-gradient(135deg, #ffffff 0%, #fef08a 40%, #f59e0b 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+.studio-btn-secondary:hover:not(:disabled) {
+  background-color: var(--surface-subtle);
+  border-color: var(--border-strong);
 }
 
-/* Ornate Gold Buttons - Tactile & Vibrant */
-.kathak-btn-gold {
-  background: linear-gradient(135deg, #f0cf68 0%, #d4af37 45%, #b45309 100%);
-  color: #140207;
-  font-weight: 700;
-  transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-  box-shadow: 0 4px 20px rgba(212, 175, 55, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.3);
-  border: 1px solid rgba(255, 240, 160, 0.5);
-}
-
-.kathak-btn-gold:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 30px rgba(245, 158, 11, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.4);
-}
-
-.kathak-btn-gold:active {
-  transform: translateY(0);
-}
-
-/* Ornate Kathak Frame Borders */
-.kathak-border {
-  border: 1px solid rgba(212, 175, 55, 0.35);
-  position: relative;
-}
-
-/* Diya Radiance Pulse */
-@keyframes diyaGlow {
-  0%, 100% {
-    opacity: 0.35;
-    transform: scale(1);
-    filter: blur(50px);
-  }
-  50% {
-    opacity: 0.7;
-    transform: scale(1.1);
-    filter: blur(65px);
-  }
-}
-
-.animate-diya {
-  animation: diyaGlow 5s infinite ease-in-out;
-}
-
-/* Subtle Shimmer for Ghungroo / Gold accents */
-@keyframes goldShimmer {
-  0% { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
-}
-
-.gold-shimmer {
-  background: linear-gradient(90deg, rgba(212,175,55,0.1) 0%, rgba(212,175,55,0.35) 50%, rgba(212,175,55,0.1) 100%);
-  background-size: 200% 100%;
-  animation: goldShimmer 3s infinite linear;
-}
-
-/* Custom Scrollbar */
+/* Crisp custom scrollbars */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 ::-webkit-scrollbar-track {
-  background: #140309;
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #541123;
-  border-radius: 4px;
-  border: 1px solid rgba(212, 175, 55, 0.3);
+  background: #d0cec7;
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #7a1832;
+  background: #b5b2a9;
 }
 
-/* FLASH WARNING & FRAME CHECK STROBE ANIMATIONS */
-@keyframes flashRedStrobe {
-  0%, 100% {
-    box-shadow: inset 0 0 40px rgba(239, 68, 68, 0.9), 0 0 35px rgba(239, 68, 68, 0.85);
-    border-color: rgba(239, 68, 68, 1);
-  }
-  50% {
-    box-shadow: inset 0 0 10px rgba(239, 68, 68, 0.2), 0 0 10px rgba(239, 68, 68, 0.2);
-    border-color: rgba(239, 68, 68, 0.4);
-  }
+/* Accessible focus rings */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
-
-.animate-flash-strobe {
-  animation: flashRedStrobe 0.7s infinite ease-in-out;
-}
-
-@keyframes flashWarningText {
-  0%, 100% {
-    transform: scale(1);
-    background-color: rgba(220, 38, 38, 0.95);
-  }
-  50% {
-    transform: scale(1.02);
-    background-color: rgba(185, 28, 28, 0.8);
-  }
-}
-
-.animate-flash-banner {
-  animation: flashWarningText 0.6s infinite ease-in-out;
-}
-

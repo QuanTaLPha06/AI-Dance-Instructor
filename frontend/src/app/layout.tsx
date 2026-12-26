@@ -1,9 +1,23 @@
 import type { Metadata } from "next";
+import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 
+const inter = Inter({
+  subsets: ["latin"],
+  variable: "--font-inter",
+  display: "swap",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  variable: "--font-jetbrains-mono",
+  display: "swap",
+});
+
 export const metadata: Metadata = {
-  title: "Kathak AI Guru • कथक नृत्य मुद्रा परिशोधन",
-  description: "AI-Powered Indian Classical Kathak Dance Pose Alignment, Kinematic Analysis & Visual Correction",
+  title: "AiDance Studio — Biomechanical Dance Coaching",
+  description:
+    "Precision reference-vs-student dance comparison, DTW temporal alignment, joint kinematics, and synchronized coaching review.",
 };
 
 export default function RootLayout({
@@ -12,8 +26,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="h-full antialiased">
-      <body className="min-h-full flex flex-col font-sans bg-[#0c0205] text-[#fdf8eb] selection:bg-amber-500/30 selection:text-amber-200">
+    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable} h-full antialiased`}>
+      <body className="min-h-full bg-[#F7F6F3] text-[#141619] font-sans selection:bg-[#F7EBE7] selection:text-[#141619]">
         {children}
       </body>
     </html>

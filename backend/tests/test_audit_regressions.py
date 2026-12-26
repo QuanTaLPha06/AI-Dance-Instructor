@@ -13,6 +13,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
@@ -20,6 +21,13 @@ from app.core.config import get_settings
 from app.infra import two_stage_routes
 from app.main import ANALYSIS_JOBS, _run_async_attempt_analysis, app
 from app.pipeline.pose_extractor import PoseExtractor
+
+
+def _legacy_two_stage_client() -> TestClient:
+    """Mounts legacy router in isolation; app.main:app keeps it disabled by default (P0-02)."""
+    legacy_app = FastAPI()
+    legacy_app.include_router(two_stage_routes.router)
+    return TestClient(legacy_app)
 
 
 def test_pose_extractor_initializes_without_mp_solutions():
@@ -31,7 +39,9 @@ def test_pose_extractor_initializes_without_mp_solutions():
 
 
 def test_two_stage_blocks_path_traversal_on_profile_and_job_ids():
-    client = TestClient(app)
+    # Confirm production app does NOT mount unauthenticated /api/v1/two-stage/*
+    assert TestClient(app).get("/api/v1/two-stage/jobs/job_123").status_code == 404
+    client = _legacy_two_stage_client()
 
     # Path traversal in profile_id on /compare
     resp = client.post(
@@ -50,7 +60,7 @@ def test_two_stage_blocks_path_traversal_on_profile_and_job_ids():
 
 
 def test_two_stage_reference_ingest_rejects_bad_signature_and_oversize(monkeypatch):
-    client = TestClient(app)
+    client = _legacy_two_stage_client()
 
     # Rejects garbage bytes with invalid video signature
     resp_sig = client.post(
@@ -72,7 +82,7 @@ def test_two_stage_reference_ingest_rejects_bad_signature_and_oversize(monkeypat
 
 
 def test_two_stage_retry_after_cleaned_upload_returns_410(tmp_path: Path):
-    client = TestClient(app)
+    client = _legacy_two_stage_client()
     job_id = "cmpjob_deadupload"
     missing_path = tmp_path / "already_deleted_student.mp4"
 

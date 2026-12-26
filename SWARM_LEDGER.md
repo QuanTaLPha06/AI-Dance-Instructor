@@ -1,0 +1,27 @@
+# SWARM LEDGER (AiDance Enterprise Overhaul)
+
+- [INIT] Environment probed: Python 3.11.9 venv OK, Node v24.13.1/npm 11.8.0/FFmpeg/FFprobe OK, docker/k6/live Postgres/Redis absent locally.
+- [W1.1] Audited repo UTF-8: 0 mojibake files on disk (mojibake was in FULL_CODEBASE.md export); added `backend/scripts/check_utf8_mojibake.py`.
+- [W1.2] Removed cross-user `HF_TOKEN` global singleton leak in `backend/app/main.py:get_qwen_corrector`.
+- [W1.3] Added bounded streaming image upload cap (10 MB) & magic-byte validation (`media_sandbox.py`) on visual-correction & frame-check.
+- [W1.4] Added `users` + `refresh_tokens` schema, Argon2id hashing, and `/api/v1/auth/{register,login,refresh,logout,me}` with rotation & reuse revocation.
+- [W1.5] Removed fabricated `98.4` / `98.5%` scores in `qwen_pose_corrector.py` & `main.py`; now re-verifies pose or labels `UNVERIFIED`.
+- [W2.1] Replaced global `threading.Lock()` + connect-per-query with `psycopg_pool.ConnectionPool` (Postgres) + WAL thread-local SQLite + Alembic `0001_initial_schema`.
+- [W2.2] Implemented real `S3ObjectStorage` (`boto3`, presigned PUT/GET, SSE-S3/KMS) + pinned `requirements.txt`.
+- [W2.3] Fixed idempotency orphan leak (checked before storing bytes) & atomic SQL cancel/complete/retry state transitions.
+- [W2.4] Converted secure ingest/compare to async `202 Accepted`, wrapped sync endpoints in `asyncio.to_thread`, added presign & direct-PUT endpoints.
+- [W3.1] Rewrote `backend/app/tasks.py` around active engines with 3 Celery queues (`gpu-inference`, `cpu-render`, `llm-coach`) & hard time limits.
+- [W3.2] Persisted job `input_payload_json` in DB so retries survive API restarts without in-memory `_job_payloads`.
+- [W3.3] Added SSE endpoint `GET /api/v1/secure/jobs/{id}/events` with Redis Pub/Sub hooks & DB fallback.
+- [W3.4] Added `aligned_video_timestamp_s` mapping & chained FFmpeg `atempo` audio sync (instructor master clock) in `comparison_video_renderer.py`.
+- [W3.5] Added thread-local `requests.Session` + `generate_batched_coaching()` (1 JSON LLM call/job instead of 9 sequential calls).
+- [W3.6] Fixed `run_full_pipeline.py` & `run_training.py` imports, replaced synthetic sine waves with real MediaPipe extraction, quarantined `audio_processor.py` & `kathak_multimodal_extractor.py` to `backend/legacy/`.
+- [W4.1] Replaced dark-maroon/gold/Cinzel CSS with "Studio Editorial Precision" (`Inter`, `JetBrains Mono`, Warm Alabaster, `#0E1013` stage, `#B85038` accent) + CSP/HSTS headers in `next.config.ts`.
+- [W4.2] Built 5-view shell (`StudioShell`, `AuthPanel`, `OverviewView`, `PracticeStudioView`, `PerformanceReviewView`, `ReferenceLibraryView`, `SessionsProgressView`) with persistent 240px sidebar & mobile drawer.
+- [W4.3] Created `frontend/src/lib/secureApi.ts` targeting `/api/v1/secure/*` with JWT refresh interceptor, presigned direct PUT uploads, real MIME extensions & SSE streaming with backoff polling fallback.
+- [W4.4] Eliminated camera-on-mount leak; wired `useMediaPipe.ts` to explicit opt-in Record mode with full `MediaStreamTrack` & `URL.revokeObjectURL` cleanup.
+- [W5.1] Built flagship dark-stage Performance Review player (0.25x–1.5x speed, segment markers, accurate `aligned_video_timestamp_s` click-to-seek).
+- [W5.2] Exposed backend-calibrated `joint_similarity_score` + `mean_deviation_deg`, surfaced `coach_summary`, `llm_model_used`, `mirror_detected`, and `movement_specific_corrections`.
+- [W7] Added `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.prod.yml`, `k8s/aidance-scaling.yaml`, `loadtests/k6_1000vu.js`, `loadtests/RESULTS.md` (50-worker local benchmark: p95=122.1ms, 0 errors).
+- [W8] Verified: pytest 104/104 PASS, frontend typecheck 0 errors, Next.js build PASS, frontend unit tests 5/5 PASS, Bandit 0 High, mojibake 0 hits; wrote `OVERNIGHT_FINAL_REPORT.md`.
+- [GAP-CLOSE] Disabled legacy `/api/v1/two-stage/*` by default (`ENABLE_LEGACY_TWO_STAGE_ROUTES=false`), fixed Bandit B608 -> 0 High / 0 Medium (`COALESCE` static SQL), wired Redis Pub/Sub SSE listener in `secure_routes.py`, fixed `alembic.ini` (`qualname`) & verified `alembic upgrade head` EXIT=0, removed fabricated formula & duplicate block in `Screen5ResultsDashboard.tsx`, fixed all 11 ESLint errors + 1 warning (`LINT=0 TYPECHECK=0 UNIT=0 BUILD=0`), ran `pip-audit` & `npm audit`, and updated `README.md`, `AUDIT_REPORT.md`, `PRODUCTION_DEPLOYMENT.md`, and `OVERNIGHT_FINAL_REPORT.md`.

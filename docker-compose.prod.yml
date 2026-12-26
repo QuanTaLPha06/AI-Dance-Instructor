@@ -1,0 +1,170 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: aidance
+      POSTGRES_USER: aidance
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_prod}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aidance -d aidance"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DATABASE_URL: postgresql://aidance:${POSTGRES_PASSWORD:-change_me_in_prod}@postgres:5432/aidance
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "1000"
+      DEFAULT_POOL_SIZE: "40"
+      RESERVE_POOL_SIZE: "10"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "1gb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-minioadmin_change_me}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+    environment:
+      AIDANCE_ENV: production
+      AIDANCE_JWT_SECRET: ${AIDANCE_JWT_SECRET}
+      AIDANCE_SIGNING_SECRET: ${AIDANCE_SIGNING_SECRET}
+      DATABASE_URL: postgresql://aidance:${POSTGRES_PASSWORD:-change_me_in_prod}@pgbouncer:5432/aidance
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: s3
+      S3_BUCKET: ${S3_BUCKET:-aidance-media}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin_change_me}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_ENABLED: ${OPENROUTER_ENABLED:-false}
+      AIDANCE_CORS_ORIGINS: ${AIDANCE_CORS_ORIGINS:-http://localhost:3000}
+      DB_POOL_MIN_SIZE: "4"
+      DB_POOL_MAX_SIZE: "16"
+    ports:
+      - "8000:8000"
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 1G
+    restart: unless-stopped
+
+  worker-inference:
+    build:
+      context: ./backend
+    command: ["celery", "-A", "app.tasks:celery_app", "worker", "-Q", "gpu-inference", "-c", "2", "--loglevel=info"]
+    environment:
+      AIDANCE_ENV: production
+      AIDANCE_JWT_SECRET: ${AIDANCE_JWT_SECRET}
+      AIDANCE_SIGNING_SECRET: ${AIDANCE_SIGNING_SECRET}
+      DATABASE_URL: postgresql://aidance:${POSTGRES_PASSWORD:-change_me_in_prod}@pgbouncer:5432/aidance
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: s3
+      S3_BUCKET: ${S3_BUCKET:-aidance-media}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin_change_me}
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 4G
+    restart: unless-stopped
+
+  worker-render:
+    build:
+      context: ./backend
+    command: ["celery", "-A", "app.tasks:celery_app", "worker", "-Q", "cpu-render", "-c", "2", "--loglevel=info"]
+    environment:
+      AIDANCE_ENV: production
+      AIDANCE_JWT_SECRET: ${AIDANCE_JWT_SECRET}
+      AIDANCE_SIGNING_SECRET: ${AIDANCE_SIGNING_SECRET}
+      DATABASE_URL: postgresql://aidance:${POSTGRES_PASSWORD:-change_me_in_prod}@pgbouncer:5432/aidance
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: s3
+      S3_BUCKET: ${S3_BUCKET:-aidance-media}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin_change_me}
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 2G
+    restart: unless-stopped
+
+  worker-llm:
+    build:
+      context: ./backend
+    command: ["celery", "-A", "app.tasks:celery_app", "worker", "-Q", "llm-coach", "-c", "8", "--loglevel=info"]
+    environment:
+      AIDANCE_ENV: production
+      AIDANCE_JWT_SECRET: ${AIDANCE_JWT_SECRET}
+      AIDANCE_SIGNING_SECRET: ${AIDANCE_SIGNING_SECRET}
+      DATABASE_URL: postgresql://aidance:${POSTGRES_PASSWORD:-change_me_in_prod}@pgbouncer:5432/aidance
+      REDIS_URL: redis://redis:6379/0
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_ENABLED: ${OPENROUTER_ENABLED:-false}
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  minio_data:

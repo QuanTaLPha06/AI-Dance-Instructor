@@ -48,12 +48,17 @@ except ImportError:
     KinematicDeviationAnalyzer = None
     DancePoseStandards = None
 
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from app.infra.auth_routes import router as auth_router
 from app.infra.secure_routes import router as secure_router
 from app.infra.two_stage_routes import router as two_stage_router
-from app.infra.media_sandbox import stream_upload_with_limit
+from app.infra.media_sandbox import (
+    read_upload_bytes_with_limit,
+    stream_upload_with_limit,
+)
 from app.core.config import get_settings, redact_sensitive
 
 _ALLOWED_VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
@@ -79,9 +84,12 @@ app = FastAPI(
     lifespan=_lifespan,
 )
 
-# Mount Hardened Production API Router (/api/v1/secure/*)
+# Mount Authentication & Hardened Production API Routers
+app.include_router(auth_router)
 app.include_router(secure_router)
-app.include_router(two_stage_router)
+# Legacy unauthenticated /api/v1/two-stage/* router is DISABLED by default (Audit P0-02).
+if os.getenv("ENABLE_LEGACY_TWO_STAGE_ROUTES", "false").lower() in {"1", "true", "yes"}:
+    app.include_router(two_stage_router)
 
 
 @app.exception_handler(Exception)
@@ -109,16 +117,30 @@ app.add_middleware(
 # In-memory storage for analysis jobs & progress tracking
 ANALYSIS_JOBS: Dict[str, Dict[str, Any]] = {}
 
-# Global instance of Qwen Pose Corrector Engine
-qwen_corrector_instance = None
+# Server-managed Qwen Pose Corrector Engine (NEVER caches user-supplied secrets)
+_qwen_corrector_instance = None
+
 
 def get_qwen_corrector(hf_token: Optional[str] = None, use_local_gpu: bool = False) -> Optional[Any]:
-    global qwen_corrector_instance
-    if HAS_QWEN_ENGINE:
-        token = hf_token or os.environ.get("HF_TOKEN", "")
-        if qwen_corrector_instance is None or token:
-            qwen_corrector_instance = QwenPoseCorrectorEngine(hf_token=token, use_local_diffusers=use_local_gpu)
-    return qwen_corrector_instance
+    """
+    Returns the server-managed QwenPoseCorrectorEngine singleton (configured solely from
+    server-side HF_TOKEN env var). If a caller explicitly passes a per-request hf_token
+    or requests local GPU, a request-scoped instance is returned and NEVER cached globally.
+    """
+    global _qwen_corrector_instance
+    if not HAS_QWEN_ENGINE or QwenPoseCorrectorEngine is None:
+        return None
+    if hf_token or use_local_gpu:
+        return QwenPoseCorrectorEngine(
+            hf_token=hf_token or os.environ.get("HF_TOKEN", ""),
+            use_local_diffusers=use_local_gpu,
+        )
+    if _qwen_corrector_instance is None:
+        _qwen_corrector_instance = QwenPoseCorrectorEngine(
+            hf_token=os.environ.get("HF_TOKEN", ""),
+            use_local_diffusers=False,
+        )
+    return _qwen_corrector_instance
 
 
 class GenreInfoResponse(BaseModel):
@@ -177,11 +199,12 @@ async def create_profile(
         await stream_upload_with_limit(video, ref_path, max_bytes=get_settings().max_upload_bytes)
 
         try:
-            profile_meta = ProfileCacheManager.create_or_update_profile(
+            profile_meta = await asyncio.to_thread(
+                ProfileCacheManager.create_or_update_profile,
                 dancer_name=dancer_name,
                 genre=genre,
                 video_path=ref_path,
-                notes=notes
+                notes=notes,
             )
             return {
                 "status": "ready",
@@ -234,12 +257,13 @@ async def ingest_reference_video(
 
         try:
             analyzer = ReferenceAnalyzer()
-            result = analyzer.analyze_and_build(
+            result = await asyncio.to_thread(
+                analyzer.analyze_and_build,
                 video_path=ref_path,
                 dancer_name=dancer_name,
                 genre=genre,
                 notes=notes,
-                profile_id=profile_id
+                profile_id=profile_id,
             )
             return result.model_dump()
         except HTTPException:
@@ -478,25 +502,22 @@ async def analyze_dance_videos(
         await stream_upload_with_limit(attempt_video, att_path, max_bytes=max_bytes)
 
         try:
-            # 1. Extract 3D Pose Sequences
-            extractor = PoseExtractor()
-            ref_landmarks, ref_fps, _ = extractor.process_video(ref_path)
-            att_landmarks, att_fps, _ = extractor.process_video(att_path)
+            def _run_sync_comparison():
+                extractor = PoseExtractor()
+                ref_landmarks, _ref_fps, _ = extractor.process_video(ref_path)
+                att_landmarks, att_fps, _ = extractor.process_video(att_path)
+                ref_arr = np.asarray(ref_landmarks, dtype=np.float32)
+                att_arr = np.asarray(att_landmarks, dtype=np.float32)
+                musical_beats = extract_musical_beats(att_path)
+                return DanceScoringEngine.evaluate_performance(
+                    ref_sequence=ref_arr,
+                    att_sequence=att_arr,
+                    genre_key=genre,
+                    fps=att_fps,
+                    musical_beats=musical_beats,
+                )
 
-            ref_arr = np.asarray(ref_landmarks, dtype=np.float32)
-            att_arr = np.asarray(att_landmarks, dtype=np.float32)
-
-            # 2. Extract Musical Beats
-            musical_beats = extract_musical_beats(att_path)
-
-            # 3. Evaluate Performance
-            result = DanceScoringEngine.evaluate_performance(
-                ref_sequence=ref_arr,
-                att_sequence=att_arr,
-                genre_key=genre,
-                fps=att_fps,
-                musical_beats=musical_beats
-            )
+            result = await asyncio.to_thread(_run_sync_comparison)
 
             res_dict = result.to_dict()
             response_payload = {
@@ -532,39 +553,48 @@ async def generate_visual_pose_correction(
     """
     if not HAS_QWEN_ENGINE or QwenPoseCorrectorEngine is None:
         raise HTTPException(status_code=503, detail="Qwen Pose Corrector Engine unavailable.")
+    if not get_settings().enable_legacy_visual_corrector and hf_token:
+        raise HTTPException(
+            status_code=403,
+            detail="User-supplied HF tokens are disabled on this deployment; use server-managed credentials.",
+        )
 
     try:
-        # 1. Decode Actual Dancer Frame
-        contents = await frame_image.read()
+        settings = get_settings()
+        # 1. Decode Actual Dancer Frame with bounded read + magic-byte validation
+        contents = await read_upload_bytes_with_limit(
+            frame_image,
+            max_bytes=settings.max_image_upload_bytes,
+            validate_image=True,
+        )
         nparr = np.frombuffer(contents, np.uint8)
         bgr_frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
         if bgr_frame is None:
             raise HTTPException(status_code=400, detail="Invalid image file uploaded.")
 
-        # 2. Decode Optional Reference Instructor Frame (Reel / Short / Instructor)
+        # 2. Decode Optional Reference Instructor Frame with bounded read + magic-byte validation
         target_ref_bgr = None
-        if reference_image is not None:
-            ref_bytes = await reference_image.read()
-            if len(ref_bytes) > 0:
-                ref_arr = np.frombuffer(ref_bytes, np.uint8)
-                target_ref_bgr = cv2.imdecode(ref_arr, cv2.IMREAD_COLOR)
-
-        # 3. Reuse cached engine (or instantiate if custom token/GPU requested)
-        token_to_use = hf_token or os.environ.get("HF_TOKEN", "")
-        if not token_to_use and not use_local_gpu:
-            corrector = get_qwen_corrector()
-        else:
-            corrector = QwenPoseCorrectorEngine(
-                hf_token=token_to_use,
-                use_local_diffusers=use_local_gpu
+        if reference_image is not None and (reference_image.filename or ""):
+            ref_bytes = await read_upload_bytes_with_limit(
+                reference_image,
+                max_bytes=settings.max_image_upload_bytes,
+                validate_image=True,
             )
+            ref_arr = np.frombuffer(ref_bytes, np.uint8)
+            target_ref_bgr = cv2.imdecode(ref_arr, cv2.IMREAD_COLOR)
+            if target_ref_bgr is None:
+                raise HTTPException(status_code=400, detail="Invalid reference image file uploaded.")
 
-        # 4. Run Multimodal Pipeline (YOLO + MediaPipe + Qwen)
-        results = corrector.analyze_and_correct_frame(
+        # 3. Never cache caller-supplied tokens in global state
+        corrector = get_qwen_corrector(hf_token=hf_token, use_local_gpu=use_local_gpu)
+
+        # 4. Run Multimodal Pipeline off the asyncio event loop
+        results = await asyncio.to_thread(
+            corrector.analyze_and_correct_frame,
             bgr_frame=bgr_frame,
             target_pose_name=pose_preset,
-            target_reference_bgr=target_ref_bgr
+            target_reference_bgr=target_ref_bgr,
         )
 
         # Helper to convert PIL Image to Base64 data URL
@@ -763,22 +793,42 @@ async def generate_video_pose_correction(
             )
             pil_after_clean = pil_after_clean.resize((target_w, target_h))
 
-            # After Dots
+            # After Dots: re-verify pose on generated image rather than fabricating 98.4%
             after_bgr = cv2.cvtColor(np.array(pil_after_clean), cv2.COLOR_RGB2BGR)
             corr_pose_data = corrector.tracker.process_image(after_bgr)
-            if not corr_pose_data.get("landmarks_detected", False) or np.all(corr_pose_data["mp_landmarks_2d"] == 0):
+            corr_detected = bool(
+                corr_pose_data.get("landmarks_detected", False)
+                and not np.all(corr_pose_data["mp_landmarks_2d"] == 0)
+            )
+            if corr_detected:
+                re_analysis = KinematicDeviationAnalyzer.analyze_pose(
+                    current_lms_3d=corr_pose_data["mp_landmarks_3d"],
+                    target_pose_name=pose_preset,
+                    target_lms_3d=ref_3d_lms,
+                    current_visibility=corr_pose_data.get("mp_visibility"),
+                )
+                corr_analysis = {
+                    "deviations": re_analysis.get("deviations", {}),
+                    "current_angles": re_analysis.get("current_angles", {}),
+                    "target_angles": re_analysis.get("target_angles", analysis.get("target_angles", {})),
+                    "accuracy_score": re_analysis.get("accuracy_score"),
+                    "score_verified": True,
+                    "pose_standard_name": f"{analysis.get('pose_standard_name', 'Dance Routine')} (Re-verified)",
+                }
+                after_title = "TARGET (RE-VERIFIED)"
+            else:
                 corr_pose_data = pose_data.copy()
-                corr_pose_data["landmarks_detected"] = True
-
-            corr_analysis = {
-                "deviations": {k: 0.0 for k in analysis.get("deviations", {})},
-                "current_angles": analysis.get("target_angles", {}),
-                "target_angles": analysis.get("target_angles", {}),
-                "accuracy_score": 98.4,
-                "pose_standard_name": f"{analysis.get('pose_standard_name', 'Dance Routine')} (Master Form)"
-            }
+                corr_analysis = {
+                    "deviations": {},
+                    "current_angles": {},
+                    "target_angles": analysis.get("target_angles", {}),
+                    "accuracy_score": None,
+                    "score_verified": False,
+                    "pose_standard_name": f"{analysis.get('pose_standard_name', 'Dance Routine')} (Unverified Guide)",
+                }
+                after_title = "TARGET GUIDE (UNVERIFIED)"
             pil_after_dots = corrector.create_annotated_overlay(
-                after_bgr, corr_pose_data, corr_analysis, title_prefix="PERFECT TARGET"
+                after_bgr, corr_pose_data, corr_analysis, title_prefix=after_title
             )
             pil_after_dots = pil_after_dots.resize((target_w, target_h))
 
@@ -840,7 +890,12 @@ async def check_dancer_framing(
         raise HTTPException(status_code=503, detail="Pose Corrector Engine unavailable.")
 
     try:
-        contents = await frame_image.read()
+        settings = get_settings()
+        contents = await read_upload_bytes_with_limit(
+            frame_image,
+            max_bytes=settings.max_image_upload_bytes,
+            validate_image=True,
+        )
         nparr = np.frombuffer(contents, np.uint8)
         bgr_frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if bgr_frame is None:
@@ -848,7 +903,7 @@ async def check_dancer_framing(
 
         h, w = bgr_frame.shape[:2]
         corrector = get_qwen_corrector()
-        pose_data = corrector.tracker.process_image(bgr_frame)
+        pose_data = await asyncio.to_thread(corrector.tracker.process_image, bgr_frame)
 
         yolo_bbox = pose_data.get("yolo_bbox", [0, 0, w, h])
         conf = pose_data.get("yolo_confidence", 0.0)

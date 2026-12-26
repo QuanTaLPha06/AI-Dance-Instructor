@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.pipeline.dance_comparison_engine import ComparisonReport
 from app.pipeline.dance_feedback_engine import DanceFeedbackReport, FeedbackCorrectionItem
@@ -86,6 +86,13 @@ class RenderConfig(BaseModel):
     max_rendered_frames: int = 450
 
 
+class AlignedCorrectionTimestamp(BaseModel):
+    student_timestamp_s: float
+    aligned_video_timestamp_s: float
+    reference_timestamp_s: float
+    joint_name: str
+
+
 class RenderResult(BaseModel):
     status: str = "RENDER_COMPLETE"
     output_path: str
@@ -97,6 +104,43 @@ class RenderResult(BaseModel):
     height: int
     file_size_bytes: int
     execution_time_sec: float
+    audio_tempo_ratio: float = 1.0
+    aligned_events: List[AlignedCorrectionTimestamp] = Field(default_factory=list)
+
+
+def _build_atempo_filter_chain(ratio: float) -> str:
+    """
+    Constructs a chained FFmpeg `atempo` filter string for any positive speed ratio.
+    FFmpeg's `atempo` requires each stage to lie within [0.5, 2.0].
+    """
+    r = max(0.25, min(4.0, float(ratio)))
+    stages: List[float] = []
+    while r > 2.0:
+        stages.append(2.0)
+        r /= 2.0
+    while r < 0.5:
+        stages.append(0.5)
+        r /= 0.5
+    stages.append(round(r, 4))
+    return ",".join(f"atempo={s:.4f}" for s in stages)
+
+
+def _map_student_time_to_video_time(
+    student_timestamp_s: float,
+    schedule: List[Tuple[int, int, float, float]],
+    output_fps: float,
+) -> float:
+    """Maps a raw student timestamp (s) to its exact DTW-aligned playback timestamp (s) in the rendered MP4."""
+    if not schedule or output_fps <= 0:
+        return round(max(0.0, float(student_timestamp_s)), 3)
+    best_idx = 0
+    best_diff = abs(schedule[0][3] - student_timestamp_s)
+    for i, (_ri, _si, _rt, s_t) in enumerate(schedule):
+        d = abs(s_t - student_timestamp_s)
+        if d < best_diff:
+            best_diff = d
+            best_idx = i
+    return round(best_idx / float(output_fps), 3)
 
 
 SKELETON_CONNECTIONS: List[Tuple[int, int]] = [
@@ -657,26 +701,34 @@ class ComparisonVideoRenderer:
                 inst_dec.close()
                 stu_dec.close()
 
-            # Audio muxing according to selected configuration
+            # Audio muxing synchronized to the DTW-warped video clock (fixes P1-18 AV desync)
             audio_used = "none"
             audio_src_path: Optional[Path] = None
+            audio_src_dur: float = 0.0
             stu_has_audio = comparison_report.rhythm_alignment.student_has_audio
             ref_has_audio = comparison_report.rhythm_alignment.reference_has_audio
 
             if cfg.audio_mode == AudioMode.STUDENT and stu_has_audio:
                 audio_src_path = stu_path
+                audio_src_dur = float(comparison_report.overall_performance.student_duration_sec or 0.0)
                 audio_used = "student"
             elif cfg.audio_mode == AudioMode.INSTRUCTOR and ref_has_audio:
                 audio_src_path = inst_path
+                audio_src_dur = float(comparison_report.overall_performance.reference_duration_sec or 0.0)
                 audio_used = "instructor"
             elif cfg.audio_mode == AudioMode.AUTO:
-                if stu_has_audio:
-                    audio_src_path = stu_path
-                    audio_used = "student"
-                elif ref_has_audio:
+                # Prefer reference instructor track as the master clock when available
+                if ref_has_audio:
                     audio_src_path = inst_path
+                    audio_src_dur = float(comparison_report.overall_performance.reference_duration_sec or 0.0)
                     audio_used = "instructor"
+                elif stu_has_audio:
+                    audio_src_path = stu_path
+                    audio_src_dur = float(comparison_report.overall_performance.student_duration_sec or 0.0)
+                    audio_used = "student"
 
+            rendered_dur = rendered_count / max(1.0, float(cfg.output_fps))
+            applied_tempo = 1.0
             if audio_src_path is not None:
                 mux_cmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -685,17 +737,39 @@ class ComparisonVideoRenderer:
                     "-map", "0:v:0",
                     "-map", "1:a:0?",
                     "-c:v", "copy",
+                ]
+                if audio_src_dur > 0.25 and rendered_dur > 0.25:
+                    raw_ratio = audio_src_dur / rendered_dur
+                    if abs(raw_ratio - 1.0) > 0.03:
+                        applied_tempo = max(0.25, min(4.0, raw_ratio))
+                        mux_cmd.extend(["-filter:a", _build_atempo_filter_chain(applied_tempo)])
+                mux_cmd.extend([
                     "-c:a", "aac",
                     "-shortest",
                     str(tmp_final),
-                ]
+                ])
                 mux_proc = subprocess.run(mux_cmd, capture_output=True, text=True, timeout=30)
                 if mux_proc.returncode != 0 or not tmp_final.exists():
                     logger.warning("audio_mux_failed_falling_back_silent", extra={"err": mux_proc.stderr.strip()})
                     shutil.copy2(tmp_video_only, tmp_final)
                     audio_used = "none"
+                    applied_tempo = 1.0
             else:
                 shutil.copy2(tmp_video_only, tmp_final)
+
+            # Map raw student correction timestamps -> exact DTW-aligned video playback timestamps (fixes P1-17)
+            aligned_events: List[AlignedCorrectionTimestamp] = []
+            for item in feedback_report.immediate_corrections:
+                aligned_t = _map_student_time_to_video_time(item.timestamp, schedule, cfg.output_fps)
+                item.aligned_video_timestamp_s = aligned_t
+                aligned_events.append(
+                    AlignedCorrectionTimestamp(
+                        student_timestamp_s=float(item.timestamp),
+                        aligned_video_timestamp_s=aligned_t,
+                        reference_timestamp_s=float(item.reference_timestamp),
+                        joint_name=item.joint_name,
+                    )
+                )
 
             # Validate final MP4 before publishing
             try:
@@ -728,4 +802,6 @@ class ComparisonVideoRenderer:
             height=probe_meta.display_height,
             file_size_bytes=final_out.stat().st_size,
             execution_time_sec=elapsed,
+            audio_tempo_ratio=round(applied_tempo, 4),
+            aligned_events=aligned_events,
         )

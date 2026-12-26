@@ -52,9 +52,9 @@ export function uploadWithProgress<T>(
     };
 
     xhr.onload = () => {
-      let body: any = null;
+      let body: { detail?: string } | null = null;
       try {
-        body = JSON.parse(xhr.responseText);
+        body = JSON.parse(xhr.responseText) as { detail?: string };
       } catch {
         // non-json response
       }

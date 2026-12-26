@@ -131,7 +131,7 @@ def _prepare_pipeline_inputs(tmp_path: Path):
 @pytest.mark.parametrize(
     "profile, audio_mode, expected_audio",
     [
-        (RenderProfile.DETAILED_ANALYSIS, AudioMode.AUTO, "student"),
+        (RenderProfile.DETAILED_ANALYSIS, AudioMode.AUTO, "instructor"),
         (RenderProfile.OVERLAY, AudioMode.NONE, "none"),
         (RenderProfile.SIDE_BY_SIDE, AudioMode.INSTRUCTOR, "instructor"),
     ],

@@ -11,9 +11,9 @@ print("=" * 70)
 print("  Training Kathak LSTM Model on Full Dataset (1.85M samples)")
 print("=" * 70 + "\n")
 
-from app.pipeline.train_kathak_model import train_kathak_model
+from app.pipeline.train_kathak_model import run_training_pipeline
 
 if __name__ == "__main__":
-    train_kathak_model()
+    run_training_pipeline()
     print("\nTraining complete!")
 

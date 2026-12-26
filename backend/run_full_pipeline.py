@@ -20,7 +20,7 @@ print("\n" + "=" * 70)
 print("  PHASE 2: Training Kathak LSTM Model on Full Dataset")
 print("=" * 70 + "\n")
 
-from app.pipeline.train_kathak_model import train_kathak_model
-train_kathak_model()
+from app.pipeline.train_kathak_model import run_training_pipeline
+run_training_pipeline()
 
 print("\nFull pipeline complete!")

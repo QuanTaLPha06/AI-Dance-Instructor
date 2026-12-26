@@ -51,8 +51,32 @@ class SecuritySettings(BaseModel):
         )
     )
 
+    # Authentication & Token Lifetimes
+    access_token_ttl_sec: int = Field(default_factory=lambda: int(os.getenv("ACCESS_TOKEN_TTL_SEC", "900")))
+    refresh_token_ttl_sec: int = Field(default_factory=lambda: int(os.getenv("REFRESH_TOKEN_TTL_SEC", str(14 * 86400))))
+    cookie_secure: bool = Field(
+        default_factory=lambda: os.getenv("AIDANCE_COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
+        or os.getenv("AIDANCE_ENV", "development").lower() == "production"
+    )
+    enable_legacy_visual_corrector: bool = Field(
+        default_factory=lambda: os.getenv("ENABLE_LEGACY_VISUAL_CORRECTOR", "false").lower() in {"1", "true", "yes"}
+    )
+
+    # S3 / R2 Object Storage
+    s3_bucket: Optional[str] = Field(default_factory=lambda: os.getenv("S3_BUCKET"))
+    s3_region: str = Field(default_factory=lambda: os.getenv("S3_REGION", "us-east-1"))
+    s3_endpoint_url: Optional[str] = Field(default_factory=lambda: os.getenv("S3_ENDPOINT_URL"))
+    s3_access_key_id: Optional[str] = Field(default_factory=lambda: os.getenv("S3_ACCESS_KEY_ID"))
+    s3_secret_access_key: Optional[str] = Field(default_factory=lambda: os.getenv("S3_SECRET_ACCESS_KEY"))
+    s3_kms_key_id: Optional[str] = Field(default_factory=lambda: os.getenv("S3_KMS_KEY_ID"))
+
+    # Database Pooling
+    db_pool_min_size: int = Field(default_factory=lambda: int(os.getenv("DB_POOL_MIN_SIZE", "2")))
+    db_pool_max_size: int = Field(default_factory=lambda: int(os.getenv("DB_POOL_MAX_SIZE", "20")))
+
     # Upload & Media Limits
-    max_upload_bytes: int = Field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))))
+    max_upload_bytes: int = Field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_BYTES", str(250 * 1024 * 1024))))
+    max_image_upload_bytes: int = Field(default_factory=lambda: int(os.getenv("MAX_IMAGE_UPLOAD_BYTES", str(10 * 1024 * 1024))))
     max_video_duration_sec: float = Field(default_factory=lambda: float(os.getenv("MAX_VIDEO_DURATION_SEC", "30.0")))
 
     # Rate Limiting & Throttling

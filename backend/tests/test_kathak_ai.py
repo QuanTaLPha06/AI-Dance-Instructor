@@ -76,16 +76,15 @@ def test_kathak_genre_profile():
     assert profile.active_mudra_detection is True
     assert profile.joint_tolerance_degrees == 8.0
 
-def test_audio_processor_and_librosa_integration():
-    from app.pipeline.audio_processor import KathakAudioProcessor
-    
-    # Test rhythm synchronization logic
-    pose_peaks = np.array([15, 45, 75, 105])  # Frame indices at 30 fps -> times 0.5s, 1.5s, 2.5s, 3.5s
-    beat_times = np.array([0.5, 1.5, 2.5, 3.5])
-    
-    res = KathakAudioProcessor.calculate_rhythm_dance_synchronization(pose_peaks, beat_times, fps=30.0)
-    assert res["rhythm_sync_score"] == 10.0
-    assert res["mean_latency_ms"] == 0.0
+def test_audio_beat_tracker_integration():
+    from app.pipeline.beat_tracker import compute_beat_alignment_score
+
+    # Active replacement for quarantined legacy audio_processor.py
+    beat_times = np.array([0.5, 1.5, 2.5, 3.5], dtype=np.float32)
+    peak_times = np.array([0.5, 1.5, 2.5, 3.5], dtype=np.float32)
+    res = compute_beat_alignment_score(beat_times, peak_times)
+    assert res["bas_score"] == pytest.approx(1.0, abs=1e-4)
+    assert res["matched_beats"] == 4
 
 def test_wham_3d_adapter_integration():
     from app.pipeline.wham_adapter import WHAMMotionAdapter

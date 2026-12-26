@@ -34,6 +34,7 @@ logger = logging.getLogger("aidance.dance_feedback_engine")
 # Optional LLM phrasing callback: receives a validated structured payload dict and returns a coaching string.
 LLMPhrasingFn = Callable[[Dict[str, Any]], str]
 LLMSummaryFn = Callable[["DanceFeedbackReport", ComparisonReport], Optional[str]]
+LLMBatchFn = Callable[[List[Dict[str, Any]], "DanceFeedbackReport", ComparisonReport], Optional[Dict[str, Any]]]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -52,6 +53,7 @@ class FeedbackCorrectionItem(BaseModel):
     confidence: float
     timestamp: float
     reference_timestamp: float
+    aligned_video_timestamp_s: Optional[float] = None
     correction_target: str
     suggested_correction: str
     practice_recommendation: str
@@ -226,10 +228,12 @@ class DanceFeedbackEngine:
         self,
         llm_phrasing_fn: Optional[LLMPhrasingFn] = None,
         llm_summary_fn: Optional[LLMSummaryFn] = None,
+        llm_batch_fn: Optional[LLMBatchFn] = None,
         llm_model_name: Optional[str] = None,
     ):
         self.llm_phrasing_fn = llm_phrasing_fn
         self.llm_summary_fn = llm_summary_fn
+        self.llm_batch_fn = llm_batch_fn
         self.llm_model_name = llm_model_name
 
     @staticmethod
@@ -396,13 +400,64 @@ class DanceFeedbackEngine:
             reverse=True,
         )[:max_immediate_corrections]
 
-        # 2B. Bounded Top-K LLM Phrasing with (joint_name, direction, severity) cache & circuit breaker
+        # 2B. Prefer single batched LLM call (1 HTTP call/job instead of 9 sequential calls — fixes P1-19)
         used_llm_any = False
+        batch_summary_text: Optional[str] = None
+        batch_used = False
         circuit_open = False
         fallback_reason: Optional[str] = None
         phrasing_cache: Dict[Tuple[str, str, str], Tuple[str, str, str, str, str]] = {}
 
-        if self.llm_phrasing_fn is not None and immediate:
+        if self.llm_batch_fn is not None and immediate:
+            batch_payloads = [
+                {
+                    "index": idx,
+                    "movement_name": item.movement_name,
+                    "joint_name": item.joint_name,
+                    "reference_angle": item.reference_angle,
+                    "student_angle": item.student_angle,
+                    "angular_deviation": item.angular_deviation,
+                    "severity": item.severity.lower(),
+                    "confidence": item.confidence,
+                    "timestamp": item.timestamp,
+                    "reference_timestamp": item.reference_timestamp,
+                    "genre": genre_name,
+                    "deterministic_cue": item.suggested_correction,
+                }
+                for idx, item in enumerate(immediate)
+            ]
+            # Preliminary report for grounded summary validation
+            prelim_report = DanceFeedbackReport(
+                genre=genre_name,
+                reference_profile_id=report.overall_performance.reference_profile_id,
+                overall_score=report.overall_performance.overall_score,
+                movement_accuracy_score=report.overall_performance.movement_accuracy_score,
+                alignment_confidence_score=report.overall_performance.alignment_confidence_score,
+                immediate_corrections=immediate,
+                movement_specific_corrections=[],
+                practice_recommendations=[],
+            )
+            try:
+                batch_res = self.llm_batch_fn(batch_payloads, prelim_report, report)
+                if isinstance(batch_res, dict):
+                    batch_used = True
+                    phrased_map = batch_res.get("corrections") or {}
+                    for idx, item in enumerate(immediate):
+                        txt = phrased_map.get(str(idx)) or phrased_map.get(idx)
+                        if isinstance(txt, str) and txt.strip():
+                            item.suggested_correction = txt.strip()
+                            used_llm_any = True
+                    raw_summary = batch_res.get("summary")
+                    if isinstance(raw_summary, str) and raw_summary.strip():
+                        batch_summary_text = raw_summary.strip()
+                else:
+                    fallback_reason = "empty_batch_llm_response"
+            except Exception as exc:
+                circuit_open = True
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+                logger.warning("llm_batch_fallback", extra={"error": fallback_reason})
+
+        elif self.llm_phrasing_fn is not None and immediate:
             for item in immediate:
                 if circuit_open:
                     break
@@ -567,8 +622,10 @@ class DanceFeedbackEngine:
             used_llm_phrasing=used_llm_any,
         )
 
-        # 5. Optional holistic session summary (at most 1 LLM call, skipped if circuit is open)
-        if self.llm_summary_fn is not None and not circuit_open:
+        # 5. Holistic session summary (reuses batched call output, zero extra HTTP calls)
+        if batch_summary_text is not None:
+            fb_report.coach_summary = batch_summary_text
+        elif not batch_used and self.llm_summary_fn is not None and not circuit_open:
             try:
                 summary_text = self.llm_summary_fn(fb_report, report)
                 if isinstance(summary_text, str) and summary_text.strip():
@@ -586,7 +643,8 @@ class DanceFeedbackEngine:
                 logger.warning("llm_summary_fallback", extra={"error": fallback_reason})
 
         if used_llm_any or fb_report.coach_summary is not None:
-            bound_self = getattr(self.llm_summary_fn, "__self__", None) if self.llm_summary_fn else None
+            ref_fn = self.llm_batch_fn or self.llm_summary_fn
+            bound_self = getattr(ref_fn, "__self__", None) if ref_fn else None
             live_model = getattr(bound_self, "model", None) if bound_self is not None else None
             fb_report.llm_model_used = live_model or self.llm_model_name
         fb_report.llm_fallback_reason = fallback_reason

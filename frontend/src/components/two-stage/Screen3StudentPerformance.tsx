@@ -68,11 +68,16 @@ export function Screen3StudentPerformance({
 
   useEffect(() => {
     if (!isRecording) {
-      setRecordSeconds(0);
       return;
     }
-    const id = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
-    return () => clearInterval(id);
+    const started = Date.now();
+    const id = setInterval(() => {
+      setRecordSeconds(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => {
+      clearInterval(id);
+      setRecordSeconds(0);
+    };
   }, [isRecording]);
 
   const startRecording = () => {

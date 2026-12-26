@@ -881,9 +881,8 @@ class QwenImageToImageEngine:
         draw.text((20, 10), title, fill=(50, 220, 130))
 
         if analysis_data:
-            score = analysis_data.get("accuracy_score", 85.0)
             pose_name = analysis_data.get("pose_standard_name", "Kathak Stance")
-            draw.text((20, 32), f"Target: {pose_name} | Target Alignment: 98.5% (Ideal Classical Geometry)", fill=(255, 255, 255))
+            draw.text((20, 32), f"Target Guide: {pose_name} (Illustrative overlay - not re-verified)", fill=(255, 255, 255))
         else:
             snippet = (prompt[:70] + "...") if len(prompt) > 70 else prompt
             draw.text((20, 32), snippet, fill=(220, 220, 220))
@@ -969,24 +968,46 @@ class QwenPoseCorrectorEngine:
         annotated_orig_pil = self.create_annotated_overlay(bgr_frame, pose_data, analysis, title_prefix="BEFORE: ACTUAL DANCER")
 
         # 7. Generate Annotated Corrected Frame with MediaPipe Skeleton (After with dots)
+        # Re-verify landmarks & score directly from the generated image; never fabricate 98.4%.
         corrected_bgr = cv2.cvtColor(np.array(corrected_pil), cv2.COLOR_RGB2BGR)
         corr_pose_data = self.tracker.process_image(corrected_bgr)
-        if not corr_pose_data.get("landmarks_detected", False) or np.all(corr_pose_data["mp_landmarks_2d"] == 0):
+        corrected_verified = bool(
+            corr_pose_data.get("landmarks_detected", False)
+            and not np.all(corr_pose_data["mp_landmarks_2d"] == 0)
+        )
+        if corrected_verified:
+            re_analysis = KinematicDeviationAnalyzer.analyze_pose(
+                current_lms_3d=corr_pose_data["mp_landmarks_3d"],
+                target_pose_name=target_pose_name,
+                target_lms_3d=target_ref_lms,
+                current_visibility=corr_pose_data.get("mp_visibility"),
+            )
+            corrected_analysis = {
+                "deviations": re_analysis.get("deviations", {}),
+                "current_angles": re_analysis.get("current_angles", {}),
+                "target_angles": re_analysis.get("target_angles", analysis.get("target_angles", {})),
+                "accuracy_score": re_analysis.get("accuracy_score"),
+                "score_verified": True,
+                "pose_standard_name": f"{analysis.get('pose_standard_name', 'Kathak')} (Re-verified)",
+            }
+            overlay_title = "AFTER: CORRECTED POSE (RE-VERIFIED)"
+        else:
             corr_pose_data = pose_data.copy()
-            corr_pose_data["landmarks_detected"] = True
+            corrected_analysis = {
+                "deviations": {},
+                "current_angles": {},
+                "target_angles": analysis.get("target_angles", {}),
+                "accuracy_score": None,
+                "score_verified": False,
+                "pose_standard_name": f"{analysis.get('pose_standard_name', 'Kathak')} (Unverified Guide)",
+            }
+            overlay_title = "AFTER: ILLUSTRATIVE GUIDE (UNVERIFIED)"
 
-        corrected_analysis = {
-            "deviations": {k: 0.0 for k in analysis.get("deviations", {})},
-            "current_angles": analysis.get("target_angles", {}),
-            "target_angles": analysis.get("target_angles", {}),
-            "accuracy_score": 98.4,
-            "pose_standard_name": f"{analysis.get('pose_standard_name', 'Kathak')} (Corrected)"
-        }
         annotated_corrected_pil = self.create_annotated_overlay(
             corrected_bgr,
             corr_pose_data,
             corrected_analysis,
-            title_prefix="AFTER: CORRECTED TARGET POSE"
+            title_prefix=overlay_title,
         )
 
         # 8. Generate Side-by-Side Comparison Image
@@ -1106,9 +1127,10 @@ class QwenPoseCorrectorEngine:
 
         # Top banner on overlay
         cv2.rectangle(vis_frame, (0, 0), (w, 54), (15, 18, 28), -1)
-        score = analysis.get("accuracy_score", 0.0)
+        score = analysis.get("accuracy_score")
+        score_label = "UNVERIFIED" if score is None else f"{float(score):.1f}%"
         pose_name = analysis.get("pose_standard_name", "Pose")
-        header_text = f"{title_prefix}: {pose_name} | ACCURACY: {score:.1f}%"
+        header_text = f"{title_prefix}: {pose_name} | ACCURACY: {score_label}"
         cv2.putText(vis_frame, header_text, (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 230, 255), 2, cv2.LINE_AA)
 
         # 5-level severity legend

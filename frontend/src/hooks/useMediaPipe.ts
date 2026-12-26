@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { FilesetResolver, PoseLandmarker, HandLandmarker } from "@mediapipe/tasks-vision";
 
+export interface NormalizedLandmarkPoint {
+  x: number;
+  y: number;
+  z?: number;
+  visibility?: number;
+}
+
 export interface DetectionResult {
   fullBodyDetected: boolean;
-  poseLandmarks: any[] | null;
-  handLandmarks: any[] | null;
+  poseLandmarks: NormalizedLandmarkPoint[] | null;
+  handLandmarks: NormalizedLandmarkPoint[][] | null;
   framingStatus: "READY" | "STEP_BACK" | "CENTER_DANCER" | "OUT_OF_FRAME" | "NO_PERSON";
   framingMessage: string;
   isFlashWarning: boolean;
@@ -145,7 +152,7 @@ export function useMediaPipe(active: boolean = true) {
 
       setDetectionResult(res);
       return res;
-    } catch (e) {
+    } catch {
       return detectionResult;
     }
   };

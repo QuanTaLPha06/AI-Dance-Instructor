@@ -66,9 +66,9 @@ export function TwoStageStudio() {
         if (st.status === "completed" || st.status === "failed") {
           clearInterval(timer);
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (!active) return;
-        setRefError(err?.message || "Failed polling reference analysis.");
+        setRefError(err instanceof Error ? err.message : "Failed polling reference analysis.");
         clearInterval(timer);
       }
     }, 1000);
@@ -92,9 +92,9 @@ export function TwoStageStudio() {
         if (st.status === "completed" || st.status === "failed" || st.status === "cancelled") {
           clearInterval(timer);
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (!active) return;
-        setCompError(err?.message || "Failed polling comparison job.");
+        setCompError(err instanceof Error ? err.message : "Failed polling comparison job.");
         clearInterval(timer);
       }
     }, 1000);
@@ -127,9 +127,9 @@ export function TwoStageStudio() {
         error: null,
       });
       advanceScreen(2);
-    } catch (err: any) {
-      if (err?.name !== "AbortError") {
-        setRefError(err?.message || "Failed to upload instructor video.");
+    } catch (err: unknown) {
+      if (!(err instanceof Error && err.name === "AbortError")) {
+        setRefError(err instanceof Error ? err.message : "Failed to upload instructor video.");
       }
     } finally {
       setIsRefUploading(false);
@@ -174,9 +174,9 @@ export function TwoStageStudio() {
         error: null,
       });
       advanceScreen(4);
-    } catch (err: any) {
-      if (err?.name !== "AbortError") {
-        setCompError(err?.message || "Failed to submit student video.");
+    } catch (err: unknown) {
+      if (!(err instanceof Error && err.name === "AbortError")) {
+        setCompError(err instanceof Error ? err.message : "Failed to submit student video.");
       }
     } finally {
       setIsStuUploading(false);

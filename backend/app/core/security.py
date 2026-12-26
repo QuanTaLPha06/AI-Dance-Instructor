@@ -10,12 +10,15 @@ import hmac
 import ipaddress
 import json
 import re
+import secrets
 import socket
 import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
@@ -24,6 +27,45 @@ from app.core.config import get_settings
 
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_PASSWORD_HASHER = PasswordHasher()
+
+
+def hash_password(password: str) -> str:
+    """Hashes a plaintext password using Argon2id."""
+    if not password or len(password) < 8:
+        raise ValueError("Password must be at least 8 characters long.")
+    return _PASSWORD_HASHER.hash(password)
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Verifies a plaintext password against an Argon2id hash in constant time."""
+    if not password or not password_hash:
+        return False
+    try:
+        return bool(_PASSWORD_HASHER.verify(password_hash, password))
+    except (VerifyMismatchError, InvalidHashError):
+        return False
+
+
+def generate_refresh_token() -> str:
+    """Generates a cryptographically secure opaque refresh token."""
+    return secrets.token_urlsafe(48)
+
+
+def hash_refresh_token(raw_token: str) -> str:
+    """Stores only SHA-256 hash of opaque refresh tokens in PostgreSQL/SQLite."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def validate_email(email: str) -> str:
+    normalized = (email or "").strip().lower()
+    if len(normalized) > 254 or not _EMAIL_RE.match(normalized):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid email address.",
+        )
+    return normalized
 
 
 class AuthUser(BaseModel):
