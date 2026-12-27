@@ -16,10 +16,13 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from celery import Celery
+from celery.exceptions import SoftTimeLimitExceeded
 
 from app.core.config import get_settings, redact_sensitive
 from app.infra.database import MetadataStore
@@ -87,7 +90,7 @@ def ingest_reference_task(
     profile_id: str,
     video_storage_key: str,
     dancer_name: str = "Instructor",
-    genre: str = "kathak",
+    genre: str = "western_freestyle",
     notes: str = "",
     filename_suffix: str = ".mp4",
 ) -> Dict[str, Any]:
@@ -139,6 +142,14 @@ def ingest_reference_task(
             )
             db.atomic_complete_job(job_id, result_storage_key=meta_key)
             return {"job_id": job_id, "profile_id": result.profile_id, "status": "completed"}
+    except SoftTimeLimitExceeded:
+        db.update_job(
+            job_id,
+            status="failed",
+            stage="timeout",
+            error_message="Reference ingestion exceeded worker time limit.",
+        )
+        raise
     except Exception as exc:
         safe_err = redact_sensitive(str(exc))
         db.update_job(job_id, status="failed", stage="error", error_message=safe_err)
@@ -207,66 +218,82 @@ def render_comparison_video_task(
     storage = build_object_storage()
     settings = get_settings()
 
-    if _is_job_cancelled(db, job_id):
+    try:
+        if _is_job_cancelled(db, job_id):
+            db.atomic_cancel_job(job_id)
+            return {"job_id": job_id, "status": "cancelled"}
+
+        db.atomic_update_progress(job_id, stage="rendering", pct=85)
+        inst_local = storage.get_local_path(instructor_video_key, expected_owner_id=instructor_owner_id)
+        stu_local = storage.get_local_path(student_video_key, expected_owner_id=owner_id)
+        ref_npz = storage.get_local_path(ref_npz_key, expected_owner_id=instructor_owner_id)
+        payload = json.loads(storage.get_bytes(report_key, expected_owner_id=owner_id).decode("utf-8"))
+        comp_report = ComparisonReport.model_validate(payload["comparison"])
+        fb_report = DanceFeedbackReport.model_validate(payload["feedback"])
+
+        ref_arrays: Dict[str, np.ndarray] = {}
+        with np.load(str(ref_npz), allow_pickle=False) as data:
+            for k in data.files:
+                ref_arrays[k] = data[k]
+
+        pre = VideoPreprocessor(max_duration_sec=settings.max_video_duration_sec)
+        stu_probe = pre.probe_and_validate(stu_local)
+        stu_plan = pre.compute_sampling_plan(stu_probe)
+        stu_seq = PoseSequenceExtractor().extract_from_stream(
+            pre.stream_normalized_frames(stu_local, stu_probe, stu_plan)
+        )
+        comp_engine = DanceComparisonEngine()
+        ref_feats = comp_engine._build_alignment_features(
+            ref_arrays["landmarks_3d"].astype(np.float32),
+            ref_arrays["biomechanical_features"].astype(np.float32),
+            ref_arrays["joint_angles"].astype(np.float32),
+            ref_arrays["valid_frame_mask"].astype(bool),
+        )
+        stu_feats = comp_engine._build_alignment_features(
+            stu_seq.landmarks_3d, stu_seq.biomechanical_features, stu_seq.joint_angles, stu_seq.valid_frame_mask
+        )
+        _, warp_path, _ = DTWAlignerEngine.align_joint_trajectories(ref_feats, stu_feats)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_mp4 = Path(tmpdir) / f"{job_id}_comparison.mp4"
+            render_res = ComparisonVideoRenderer().render(
+                instructor_video_path=inst_local,
+                student_video_path=stu_local,
+                output_path=out_mp4,
+                warp_path=warp_path,
+                ref_arrays=ref_arrays,
+                stu_landmarks_2d=stu_seq.landmarks_2d,
+                stu_timestamps_sec=stu_seq.timestamps_sec,
+                stu_joint_angles=stu_seq.joint_angles,
+                stu_valid_mask=stu_seq.valid_frame_mask,
+                stu_landmark_confidence=stu_seq.landmark_confidence,
+                stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
+                ref_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
+                comparison_report=comp_report,
+                feedback_report=fb_report,
+                config=RenderConfig(profile=RenderProfile(render_profile), audio_mode=AudioMode(audio_mode)),
+            )
+            video_key = storage.put_file(out_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4")
+
+        payload["render_result"] = render_res.model_dump()
+        storage.put_bytes(json.dumps(payload).encode("utf-8"), owner_id=owner_id, category="reports", filename=f"{job_id}_report.json")
+        db.atomic_complete_job(job_id, video_storage_key=video_key)
+        return {"job_id": job_id, "status": "completed", "video_storage_key": video_key}
+    except RenderingCancelledError:
         db.atomic_cancel_job(job_id)
         return {"job_id": job_id, "status": "cancelled"}
-
-    db.atomic_update_progress(job_id, stage="rendering", pct=85)
-    inst_local = storage.get_local_path(instructor_video_key, expected_owner_id=instructor_owner_id)
-    stu_local = storage.get_local_path(student_video_key, expected_owner_id=owner_id)
-    ref_npz = storage.get_local_path(ref_npz_key, expected_owner_id=instructor_owner_id)
-    payload = json.loads(storage.get_bytes(report_key, expected_owner_id=owner_id).decode("utf-8"))
-    comp_report = ComparisonReport.model_validate(payload["comparison"])
-    fb_report = DanceFeedbackReport.model_validate(payload["feedback"])
-
-    ref_arrays: Dict[str, np.ndarray] = {}
-    with np.load(str(ref_npz), allow_pickle=False) as data:
-        for k in data.files:
-            ref_arrays[k] = data[k]
-
-    pre = VideoPreprocessor(max_duration_sec=settings.max_video_duration_sec)
-    stu_probe = pre.probe_and_validate(stu_local)
-    stu_plan = pre.compute_sampling_plan(stu_probe)
-    stu_seq = PoseSequenceExtractor().extract_from_stream(
-        pre.stream_normalized_frames(stu_local, stu_probe, stu_plan)
-    )
-    comp_engine = DanceComparisonEngine()
-    ref_feats = comp_engine._build_alignment_features(
-        ref_arrays["landmarks_3d"].astype(np.float32),
-        ref_arrays["biomechanical_features"].astype(np.float32),
-        ref_arrays["joint_angles"].astype(np.float32),
-        ref_arrays["valid_frame_mask"].astype(bool),
-    )
-    stu_feats = comp_engine._build_alignment_features(
-        stu_seq.landmarks_3d, stu_seq.biomechanical_features, stu_seq.joint_angles, stu_seq.valid_frame_mask
-    )
-    _, warp_path, _ = DTWAlignerEngine.align_joint_trajectories(ref_feats, stu_feats)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        out_mp4 = Path(tmpdir) / f"{job_id}_comparison.mp4"
-        render_res = ComparisonVideoRenderer().render(
-            instructor_video_path=inst_local,
-            student_video_path=stu_local,
-            output_path=out_mp4,
-            warp_path=warp_path,
-            ref_arrays=ref_arrays,
-            stu_landmarks_2d=stu_seq.landmarks_2d,
-            stu_timestamps_sec=stu_seq.timestamps_sec,
-            stu_joint_angles=stu_seq.joint_angles,
-            stu_valid_mask=stu_seq.valid_frame_mask,
-            stu_landmark_confidence=stu_seq.landmark_confidence,
-            stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
-            ref_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
-            comparison_report=comp_report,
-            feedback_report=fb_report,
-            config=RenderConfig(profile=RenderProfile(render_profile), audio_mode=AudioMode(audio_mode)),
+    except SoftTimeLimitExceeded:
+        db.update_job(
+            job_id,
+            status="failed",
+            stage="timeout",
+            error_message="Video rendering exceeded worker time limit.",
         )
-        video_key = storage.put_file(out_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4")
-
-    payload["render_result"] = render_res.model_dump()
-    storage.put_bytes(json.dumps(payload).encode("utf-8"), owner_id=owner_id, category="reports", filename=f"{job_id}_report.json")
-    db.atomic_complete_job(job_id, video_storage_key=video_key)
-    return {"job_id": job_id, "status": "completed", "video_storage_key": video_key}
+        raise
+    except Exception as exc:
+        safe_err = redact_sensitive(str(exc))
+        db.update_job(job_id, status="failed", stage="error", error_message=safe_err)
+        raise
 
 
 @celery_app.task(
@@ -409,6 +436,7 @@ def analyze_and_render_task(
             import cv2
 
             worst = [c for c in fb_report.immediate_corrections if c.angular_deviation >= 15.0][:3]
+            extracted_qwen: list[tuple[int, Any, Any]] = []
             if worst:
                 cap = cv2.VideoCapture(str(stu_local_path))
                 try:
@@ -418,13 +446,35 @@ def analyze_and_render_task(
                         if not ok_f or frame_bgr is None:
                             item.qwen_preview_status = "unavailable"
                             continue
-                        q_res = generate_honest_keyframe_fix(
-                            student_frame_bgr=frame_bgr,
-                            joint_name=item.joint_name,
-                            student_angle=item.student_angle,
-                            target_angle=item.reference_angle,
-                            deviation_deg=item.angular_deviation,
+                        extracted_qwen.append((idx_q, item, frame_bgr.copy()))
+                finally:
+                    cap.release()
+
+            if extracted_qwen:
+                q_deadline = time.monotonic() + 25.0
+                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="celery-qwen") as q_pool:
+                    futs = [
+                        (
+                            idx_q,
+                            item,
+                            q_pool.submit(
+                                generate_honest_keyframe_fix,
+                                student_frame_bgr=frame_bgr,
+                                joint_name=item.joint_name,
+                                student_angle=item.student_angle,
+                                target_angle=item.reference_angle,
+                                deviation_deg=item.angular_deviation,
+                            ),
                         )
+                        for idx_q, item, frame_bgr in extracted_qwen
+                    ]
+                    for idx_q, item, fut in futs:
+                        rem = max(0.5, q_deadline - time.monotonic())
+                        try:
+                            q_res = fut.result(timeout=rem)
+                        except Exception:
+                            item.qwen_preview_status = "unavailable"
+                            continue
                         item.qwen_preview_status = q_res["qwen_preview_status"]
                         item.qwen_verified_delta_deg = q_res.get("verified_delta_deg")
                         if q_res.get("original_png_bytes"):
@@ -441,8 +491,6 @@ def analyze_and_render_task(
                                 category="reports",
                                 filename=f"{job_id}_qwen_{idx_q}_fixed.png",
                             )
-                finally:
-                    cap.release()
         else:
             for item in fb_report.immediate_corrections:
                 if item.angular_deviation >= 15.0:
@@ -478,13 +526,13 @@ def analyze_and_render_task(
                 ref_meta.source_video.file_path, expected_owner_id=ref_row["owner_id"]
             )
             with tempfile.TemporaryDirectory() as tmpdir:
-                renderer = ComparisonVideoRenderer()
-                if render_mode in ("side_by_side", "both"):
-                    tmp_mp4 = Path(tmpdir) / f"{job_id}_comparison.mp4"
-                    render_res = renderer.render(
+                def _run_render(profile: RenderProfile, out_name: str):
+                    renderer = ComparisonVideoRenderer()
+                    out_p = Path(tmpdir) / out_name
+                    res = renderer.render(
                         instructor_video_path=inst_local,
                         student_video_path=stu_local_path,
-                        output_path=tmp_mp4,
+                        output_path=out_p,
                         warp_path=warp_path,
                         ref_arrays=ref_arrays,
                         stu_landmarks_2d=stu_seq.landmarks_2d,
@@ -497,47 +545,41 @@ def analyze_and_render_task(
                         comparison_report=comp_report,
                         feedback_report=fb_report,
                         config=RenderConfig(
-                            profile=RenderProfile(render_profile),
+                            profile=profile,
                             audio_mode=AudioMode(audio_mode),
                             render_mode=render_mode,
                             song_name=song_name,
                         ),
                     )
-                    video_key = storage.put_file(
-                        tmp_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4"
-                    )
-                    result_payload["render_result"] = render_res.model_dump()
+                    return out_p, res
 
-                if render_mode in ("overlap", "both"):
-                    tmp_ov = Path(tmpdir) / f"{job_id}_overlap.mp4"
-                    ov_res = renderer.render(
-                        instructor_video_path=inst_local,
-                        student_video_path=stu_local_path,
-                        output_path=tmp_ov,
-                        warp_path=warp_path,
-                        ref_arrays=ref_arrays,
-                        stu_landmarks_2d=stu_seq.landmarks_2d,
-                        stu_timestamps_sec=stu_seq.timestamps_sec,
-                        stu_joint_angles=stu_seq.joint_angles,
-                        stu_valid_mask=stu_seq.valid_frame_mask,
-                        stu_landmark_confidence=stu_seq.landmark_confidence,
-                        stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
-                        ref_scaled_size=(ref_meta.sampling_plan.scaled_width, ref_meta.sampling_plan.scaled_height),
-                        comparison_report=comp_report,
-                        feedback_report=fb_report,
-                        config=RenderConfig(
-                            profile=RenderProfile.OVERLAP,
-                            audio_mode=AudioMode(audio_mode),
-                            render_mode=render_mode,
-                            song_name=song_name,
-                        ),
+                want_sbs = render_mode in ("side_by_side", "both")
+                want_ov = render_mode in ("overlap", "both")
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="celery-render") as r_pool:
+                    fut_sbs = (
+                        r_pool.submit(_run_render, RenderProfile(render_profile), f"{job_id}_comparison.mp4")
+                        if want_sbs
+                        else None
                     )
-                    overlap_video_key = storage.put_file(
-                        tmp_ov, owner_id=owner_id, category="renders", filename=f"{job_id}_overlap.mp4"
+                    fut_ov = (
+                        r_pool.submit(_run_render, RenderProfile.OVERLAP, f"{job_id}_overlap.mp4")
+                        if want_ov
+                        else None
                     )
-                    if video_key is None:
-                        video_key = overlap_video_key
-                    result_payload["overlap_render_result"] = ov_res.model_dump()
+                    if fut_sbs is not None:
+                        tmp_mp4, render_res = fut_sbs.result()
+                        video_key = storage.put_file(
+                            tmp_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4"
+                        )
+                        result_payload["render_result"] = render_res.model_dump()
+                    if fut_ov is not None:
+                        tmp_ov, ov_res = fut_ov.result()
+                        overlap_video_key = storage.put_file(
+                            tmp_ov, owner_id=owner_id, category="renders", filename=f"{job_id}_overlap.mp4"
+                        )
+                        if video_key is None:
+                            video_key = overlap_video_key
+                        result_payload["overlap_render_result"] = ov_res.model_dump()
 
                 storage.put_bytes(
                     json.dumps(result_payload).encode("utf-8"),
@@ -562,6 +604,14 @@ def analyze_and_render_task(
     except RenderingCancelledError:
         db.atomic_cancel_job(job_id)
         return {"job_id": job_id, "status": "cancelled"}
+    except SoftTimeLimitExceeded:
+        db.update_job(
+            job_id,
+            status="failed",
+            stage="timeout",
+            error_message="Analysis and rendering exceeded worker time limit.",
+        )
+        raise
     except Exception as exc:
         safe_err = redact_sensitive(str(exc))
         db.update_job(job_id, status="failed", stage="error", error_message=safe_err)

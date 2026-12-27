@@ -274,6 +274,27 @@ def test_w3_1_celery_queues_and_timeouts():
     assert "aidance.analyze_and_render" in celery_app.conf.task_routes
 
 
+def test_w3_1b_celery_soft_time_limit_marks_job_failed(tmp_path: Path, monkeypatch):
+    from celery.exceptions import SoftTimeLimitExceeded
+    import app.tasks as tasks_mod
+
+    db = MetadataStore(database_url=f"sqlite:///{tmp_path / 'timeout.db'}")
+    db.create_job("j_timeout", "alice", "ref_1", "compare_and_render")
+    monkeypatch.setattr(tasks_mod, "MetadataStore", lambda: db)
+    monkeypatch.setattr(tasks_mod, "build_object_storage", lambda: LocalObjectStorage(base_dir=tmp_path / "v"))
+    monkeypatch.setattr(tasks_mod, "_is_job_cancelled", lambda *_a, **_kw: (_ for _ in ()).throw(SoftTimeLimitExceeded()))
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        analyze_and_render_task.run("j_timeout", "alice", "ref_1", "users/alice/stu.mp4")
+
+    row = db.get_job("j_timeout")
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["stage"] == "timeout"
+    assert "time limit" in (row["error_message"] or "").lower()
+    db.close()
+
+
 def test_w3_2_crash_safe_retry_persists_payload_in_db(tmp_path: Path):
     db = MetadataStore(database_url=f"sqlite:///{tmp_path / 'retry.db'}")
     db.create_job(

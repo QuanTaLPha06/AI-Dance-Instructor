@@ -691,6 +691,7 @@ class HardenedPipelineCoordinator:
                     cap.release()
 
             if extracted_frames:
+                q_deadline = time.monotonic() + 25.0
                 with ThreadPoolExecutor(max_workers=3, thread_name_prefix="aidance-qwen") as q_pool:
                     futs = [
                         (
@@ -710,7 +711,7 @@ class HardenedPipelineCoordinator:
                     ]
                     for idx_q, item, frame_bgr, fut in futs:
                         try:
-                            q_res = fut.result(timeout=45.0)
+                            q_res = fut.result(timeout=max(0.5, q_deadline - time.monotonic()))
                         except Exception:
                             item.qwen_preview_status = "unavailable"
                             continue
