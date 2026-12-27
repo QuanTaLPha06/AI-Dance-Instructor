@@ -337,10 +337,10 @@ class VideoPreprocessor:
         - Uses O(1) memory per frame with zero temporary image files on disk.
         """
         vf_chain = (
+            f"setpts=PTS-STARTPTS,"
             f"fps={plan.target_fps},"
             f"scale={plan.scaled_width}:{plan.scaled_height}:flags=lanczos,"
-            f"setsar=1,"
-            f"setpts=PTS-STARTPTS"
+            f"setsar=1"
         )
 
         cmd = [

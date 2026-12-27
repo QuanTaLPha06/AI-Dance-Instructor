@@ -227,7 +227,7 @@ class _SequentialVideoDecoder:
             "-loglevel", "error",
             "-i", str(video_path),
             "-an",
-            "-vf", f"fps={fps},scale={width}:{height}:flags=lanczos,setsar=1,setpts=PTS-STARTPTS",
+            "-vf", f"setpts=PTS-STARTPTS,fps={fps},scale={width}:{height}:flags=lanczos,setsar=1",
             "-pix_fmt", "bgr24",
             "-f", "rawvideo",
             "pipe:1",
@@ -371,6 +371,7 @@ class ComparisonVideoRenderer:
                         seg_bgr = t1[1] if tier_rank[t1[0]] >= tier_rank[t2[0]] else t2[1]
                     cv2.line(canvas, pt1, pt2, seg_bgr, 3, cv2.LINE_AA)
 
+        placed_boxes: List[Tuple[int, int, int, int]] = []
         for j_idx, j_name in enumerate(CANONICAL_JOINT_ANGLES):
             lm_idx = JOINT_LANDMARK_INDEX[j_name]
             pt = to_px(lm_idx)
@@ -395,9 +396,22 @@ class ComparisonVideoRenderer:
             if show_angles and joint_angles is not None and j_idx < len(joint_angles):
                 ang = float(joint_angles[j_idx])
                 tag = f"{ang:.0f}°" + (f" {label}" if label else "")
-                tx = min(w - 65, pt[0] + 8)
-                ty = max(14, pt[1] - 4)
-                cv2.rectangle(canvas, (tx - 2, ty - 11), (tx + len(tag) * 6 + 4, ty + 3), (15, 18, 28), -1)
+                box_w = len(tag) * 6 + 6
+                box_h = 14
+                tx = max(4, min(w - box_w - 4, pt[0] + 10))
+                ty = max(16, min(h - 6, pt[1] - 4))
+                # Nudge vertically to avoid overlapping previously placed joint labels
+                for _ in range(8):
+                    cand = (tx - 2, ty - 11, tx - 2 + box_w, ty + 3)
+                    overlaps = any(
+                        not (cand[2] < b[0] or cand[0] > b[2] or cand[3] < b[1] or cand[1] > b[3])
+                        for b in placed_boxes
+                    )
+                    if not overlaps:
+                        break
+                    ty = ty + 16 if ty + 18 < h - 4 else max(16, ty - 16)
+                placed_boxes.append((tx - 2, ty - 11, tx - 2 + box_w, ty + 3))
+                cv2.rectangle(canvas, (tx - 2, ty - 11), (tx - 2 + box_w, ty + 3), (15, 18, 28), -1)
                 cv2.putText(canvas, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.34, color_bgr, 1, cv2.LINE_AA)
 
         return canvas
@@ -615,9 +629,16 @@ class ComparisonVideoRenderer:
             if active_corrections:
                 cy = bot_y + 50
                 for corr in active_corrections[:2]:
+                    safe_cue = (
+                        str(corr.suggested_correction or "")
+                        .replace("→", "->")
+                        .replace("—", "-")
+                        .replace("–", "-")
+                        .replace("Δ", "d")
+                    )
                     txt = (
                         f"[{corr.severity}] {corr.joint_name.upper()} ({corr.student_angle:.0f}° -> {corr.reference_angle:.0f}°): "
-                        f"{corr.suggested_correction}"
+                        f"{safe_cue}"
                     )
                     draw.text((14, cy), txt[:135], fill=corr.color_hex, font=self._font_sm)
                     cy += 18
