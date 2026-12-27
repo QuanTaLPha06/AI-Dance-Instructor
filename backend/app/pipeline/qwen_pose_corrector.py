@@ -979,7 +979,7 @@ class QwenPoseCorrectorEngine:
             re_analysis = KinematicDeviationAnalyzer.analyze_pose(
                 current_lms_3d=corr_pose_data["mp_landmarks_3d"],
                 target_pose_name=target_pose_name,
-                target_lms_3d=target_ref_lms,
+                target_lms_3d=ref_lms_3d,
                 current_visibility=corr_pose_data.get("mp_visibility"),
             )
             corrected_analysis = {
@@ -1178,7 +1178,8 @@ class QwenPoseCorrectorEngine:
 
         draw.text((25, 14), "ACTUAL DANCER (YOLO + MEDIAPIPE KINEMATICS)", fill=(0, 230, 255))
         draw.text((w + 25, 14), "QWEN GENERATED PERFECT DANCE POSITION", fill=(50, 230, 140))
-        draw.text((25, 38), f"Target Standard: {analysis.get('pose_standard_name', 'Kathak')} | Measured Pose Score: {analysis.get('accuracy_score', 80):.1f}%", fill=(200, 210, 230))
+        score_label = "UNVERIFIED" if analysis.get("accuracy_score") is None else f"{float(analysis['accuracy_score']):.1f}%"
+        draw.text((25, 38), f"Target Standard: {analysis.get('pose_standard_name', 'Choreography')} | Measured Pose Score: {score_label}", fill=(200, 210, 230))
         draw.text((w + 25, 38), "Preserved Dancer Identity, Costume & Mudras", fill=(180, 230, 200))
 
         # Paste side-by-side
@@ -1198,3 +1199,92 @@ class QwenPoseCorrectorEngine:
         draw.text((25, bot_y + 34), cues_text, fill=(240, 240, 240))
 
         return combined
+
+
+def generate_honest_keyframe_fix(
+    student_frame_bgr: np.ndarray,
+    joint_name: str,
+    student_angle: float,
+    target_angle: float,
+    deviation_deg: float,
+    hf_token: Optional[str] = None,
+    model_id: str = "Qwen/Qwen-Image-Edit-2511",
+) -> Dict[str, Any]:
+    """
+    Runs Qwen image-to-image on a single worst keyframe when a real HF_TOKEN (or local GPU)
+    is available, then re-runs MediaPipe on the output to compute a genuinely verified
+    angle delta. NEVER fabricates scores or placeholder overlays — gracefully returns
+    `qwen_preview_status: "unavailable"` when inference is unavailable or unverified.
+    """
+    token = (hf_token or os.getenv("HF_TOKEN") or "").strip()
+    if not token or not HAS_HF_HUB:
+        return {
+            "qwen_preview_status": "unavailable",
+            "reason": "hf_token_unset",
+            "original_png_bytes": None,
+            "corrected_png_bytes": None,
+            "verified_delta_deg": None,
+        }
+
+    try:
+        rgb = cv2.cvtColor(student_frame_bgr, cv2.COLOR_BGR2RGB)
+        orig_pil = Image.fromarray(rgb)
+        orig_buf = io.BytesIO()
+        orig_pil.save(orig_buf, format="PNG")
+        orig_bytes = orig_buf.getvalue()
+
+        human_joint = joint_name.replace("_", " ")
+        prompt = (
+            f"Adjust the dancer's {human_joint} from {student_angle:.0f} degrees to {target_angle:.0f} degrees "
+            "to match the clean target choreography pose. Keep the dancer's face, body, clothing, camera angle, "
+            "lighting, and studio background completely identical."
+        )
+        client = InferenceClient(token=token)
+        corrected_pil = client.image_to_image(orig_bytes, prompt=prompt, model=model_id)
+        if not isinstance(corrected_pil, Image.Image):
+            return {
+                "qwen_preview_status": "unavailable",
+                "reason": "invalid_model_output",
+                "original_png_bytes": orig_bytes,
+                "corrected_png_bytes": None,
+                "verified_delta_deg": None,
+            }
+
+        corr_buf = io.BytesIO()
+        corrected_pil.save(corr_buf, format="PNG")
+        corr_bytes = corr_buf.getvalue()
+
+        # Re-verify angle delta honestly using MediaPipe on the generated frame
+        verified_delta: Optional[float] = None
+        corr_bgr = cv2.cvtColor(np.array(corrected_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+        tracker = YoloMediaPipePoseTracker()
+        try:
+            pose_res = tracker.process_image(corr_bgr)
+            if pose_res.get("landmarks_detected") and pose_res.get("mp_landmarks_3d") is not None:
+                re_analysis = KinematicDeviationAnalyzer.analyze_pose(
+                    current_lms_3d=pose_res["mp_landmarks_3d"],
+                    custom_target_angles={joint_name: float(target_angle)},
+                    current_visibility=pose_res.get("mp_visibility"),
+                )
+                cur_angles = re_analysis.get("current_angles") or {}
+                if joint_name in cur_angles:
+                    new_err = abs(float(cur_angles[joint_name]) - float(target_angle))
+                    verified_delta = round(float(deviation_deg) - new_err, 1)
+        finally:
+            tracker.close()
+
+        return {
+            "qwen_preview_status": "verified" if verified_delta is not None else "unavailable",
+            "reason": None if verified_delta is not None else "pose_reverification_failed",
+            "original_png_bytes": orig_bytes,
+            "corrected_png_bytes": corr_bytes,
+            "verified_delta_deg": verified_delta,
+        }
+    except Exception as exc:
+        return {
+            "qwen_preview_status": "unavailable",
+            "reason": f"qwen_error:{type(exc).__name__}",
+            "original_png_bytes": None,
+            "corrected_png_bytes": None,
+            "verified_delta_deg": None,
+        }

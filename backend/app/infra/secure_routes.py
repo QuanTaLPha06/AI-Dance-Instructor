@@ -61,16 +61,30 @@ class PresignUploadRequest(BaseModel):
 class CreateReferenceRequest(BaseModel):
     video_object_key: str
     dancer_name: str = Field("Instructor", max_length=120)
-    genre: str = Field("kathak", max_length=60)
+    genre: str = Field("hip_hop", max_length=60)
     notes: str = Field("", max_length=500)
 
 
 class CreateComparisonRequest(BaseModel):
     profile_id: str
     student_video_object_key: str
+    song_name: Optional[str] = Field(None, max_length=140)
     render_video: bool = True
     render_profile: RenderProfile = RenderProfile.DETAILED_ANALYSIS
+    render_mode: str = Field("side_by_side", pattern="^(side_by_side|overlap|both)$")
     audio_mode: AudioMode = AudioMode.AUTO
+
+
+def _parse_json_list(raw: Optional[str]) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed]
+    except Exception:
+        pass
+    return []
 
 
 def _safe_video_suffix(filename: Optional[str]) -> str:
@@ -86,6 +100,12 @@ def _format_job_response(
     resp = {
         "job_id": job["job_id"],
         "profile_id": job["profile_id"],
+        "song_name": job.get("song_name"),
+        "routine_key": job.get("routine_key"),
+        "take_number": int(job.get("take_number") or 1),
+        "previous_job_id": job.get("previous_job_id"),
+        "resolved_from_last_take": _parse_json_list(job.get("resolved_from_last_take_json")),
+        "persistent_focus_areas": _parse_json_list(job.get("persistent_focus_areas_json")),
         "job_type": job.get("job_type", "compare_and_render"),
         "status": job["status"],
         "stage": job["stage"],
@@ -94,6 +114,7 @@ def _format_job_response(
         "error_message": redact_sensitive(job["error_message"]) if job.get("error_message") else None,
         "report_download_url": None,
         "video_download_url": None,
+        "overlap_video_download_url": None,
         "created_at": job.get("created_at"),
         "updated_at": job.get("updated_at"),
     }
@@ -104,6 +125,10 @@ def _format_job_response(
     if job.get("video_storage_key"):
         resp["video_download_url"] = coord.storage.generate_signed_download_url(
             job["video_storage_key"], user_id
+        )
+    if job.get("overlap_video_storage_key"):
+        resp["overlap_video_download_url"] = coord.storage.generate_signed_download_url(
+            job["overlap_video_storage_key"], user_id
         )
     return resp
 
@@ -311,6 +336,8 @@ def secure_create_comparison_async(
         render_profile=payload.render_profile,
         audio_mode=payload.audio_mode,
         idempotency_key=idempotency_key,
+        song_name=payload.song_name,
+        render_mode=payload.render_mode,
     )
     return _format_job_response(job, coord, current_user.user_id)
 
@@ -319,8 +346,10 @@ def secure_create_comparison_async(
 async def secure_submit_comparison(
     profile_id: str = Form(...),
     video: UploadFile = File(...),
+    song_name: Optional[str] = Form(None),
     render_video: bool = Form(True),
     render_profile: RenderProfile = Form(RenderProfile.DETAILED_ANALYSIS),
+    render_mode: str = Form("side_by_side"),
     audio_mode: AudioMode = Form(AudioMode.AUTO),
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     current_user: AuthUser = Depends(get_current_user),
@@ -341,6 +370,9 @@ async def secure_submit_comparison(
                 "status": existing["status"],
                 "stage": existing["stage"],
                 "idempotency_key": existing.get("idempotency_key"),
+                "song_name": existing.get("song_name"),
+                "routine_key": existing.get("routine_key"),
+                "take_number": int(existing.get("take_number") or 1),
             }
 
     ref_row = coord.db.get_reference_profile(profile_id)
@@ -365,12 +397,53 @@ async def secure_submit_comparison(
         render_profile=render_profile,
         audio_mode=audio_mode,
         idempotency_key=idempotency_key,
+        song_name=song_name,
+        render_mode=render_mode,
     )
     return {
         "job_id": job["job_id"],
         "status": job["status"],
         "stage": job["stage"],
         "idempotency_key": job.get("idempotency_key"),
+        "song_name": job.get("song_name"),
+        "routine_key": job.get("routine_key"),
+        "take_number": int(job.get("take_number") or 1),
+        "previous_job_id": job.get("previous_job_id"),
+    }
+
+
+@router.get("/routines/{routine_key}/history")
+def secure_get_routine_history(
+    routine_key: str,
+    limit: int = Query(20, ge=1, le=100),
+    current_user: AuthUser = Depends(get_current_user),
+    coord: HardenedPipelineCoordinator = Depends(get_coordinator),
+):
+    """Returns chronological takes, resolved improvements, and recurring issues for a song/routine."""
+    clean_key = routine_key.strip()
+    if not clean_key or len(clean_key) > 140 or "/" in clean_key or ".." in clean_key:
+        raise HTTPException(status_code=400, detail="Invalid routine_key.")
+    rows = coord.db.get_routine_history(current_user.user_id, clean_key, limit=limit)
+    takes = []
+    for row in rows:
+        item = _format_job_response(row, coord, current_user.user_id)
+        item["overall_score"] = None
+        if row.get("result_storage_key"):
+            try:
+                raw = coord.storage.get_bytes(
+                    row["result_storage_key"], expected_owner_id=current_user.user_id
+                )
+                payload = json.loads(raw.decode("utf-8"))
+                fb = payload.get("feedback") or {}
+                item["overall_score"] = fb.get("overall_score")
+            except Exception:
+                pass
+        takes.append(item)
+    return {
+        "routine_key": clean_key,
+        "song_name": takes[-1]["song_name"] if takes else None,
+        "take_count": len(takes),
+        "takes": takes,
     }
 
 
@@ -418,17 +491,39 @@ def secure_get_comparison_media(
     video_url = None
     if job.get("video_storage_key"):
         video_url = coord.storage.generate_signed_download_url(job["video_storage_key"], current_user.user_id)
+    overlap_video_url = None
+    if job.get("overlap_video_storage_key"):
+        overlap_video_url = coord.storage.generate_signed_download_url(
+            job["overlap_video_storage_key"], current_user.user_id
+        )
     report_data = None
     if job.get("result_storage_key"):
         try:
             raw = coord.storage.get_bytes(job["result_storage_key"], expected_owner_id=current_user.user_id)
             report_data = json.loads(raw.decode("utf-8"))
+            # Sign any Qwen keyframe preview storage keys so the browser can load them safely
+            fb = report_data.get("feedback") if isinstance(report_data, dict) else None
+            if isinstance(fb, dict):
+                for item in fb.get("immediate_corrections") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    for url_field in ("qwen_original_url", "qwen_preview_url"):
+                        val = item.get(url_field)
+                        if isinstance(val, str) and val.startswith(f"users/{current_user.user_id}/"):
+                            item[url_field] = coord.storage.generate_signed_download_url(val, current_user.user_id)
         except Exception:
             report_data = None
     return {
         "job_id": job_id,
+        "song_name": job.get("song_name"),
+        "routine_key": job.get("routine_key"),
+        "take_number": int(job.get("take_number") or 1),
+        "previous_job_id": job.get("previous_job_id"),
+        "resolved_from_last_take": _parse_json_list(job.get("resolved_from_last_take_json")),
+        "persistent_focus_areas": _parse_json_list(job.get("persistent_focus_areas_json")),
         "status": job["status"],
         "video_url": video_url,
+        "overlap_video_url": overlap_video_url,
         "report": report_data,
     }
 

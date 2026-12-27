@@ -69,7 +69,7 @@ export function OverviewView({
             className="studio-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm"
           >
             <Play className="w-3.5 h-3.5 text-[#B85038]" />
-            Sample Kathak Review
+            Live 30s Demo
           </button>
           <button
             type="button"
@@ -155,7 +155,8 @@ export function OverviewView({
           <div className="p-10 text-center space-y-3">
             <p className="text-sm font-semibold text-[#141619]">Your studio is ready for your first take</p>
             <p className="text-xs text-[#5A5E66] max-w-md mx-auto">
-              Preview the flagship dark-stage Performance Review with a pre-loaded Kathak session, or upload your own instructor routine to begin.
+              Preview the Side-by-Side, Overlap &amp; Qwen Pose Fix review with a pre-loaded 30-second
+              choreography session, or upload any choreographer clip to begin.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
               <button
@@ -164,7 +165,7 @@ export function OverviewView({
                 className="studio-btn-primary px-4 py-2 text-xs inline-flex items-center gap-1.5"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                Open Sample Kathak Review
+                Explore Live 30s Demo
               </button>
               <button
                 type="button"
@@ -192,7 +193,16 @@ export function OverviewView({
               <tbody className="divide-y divide-[#E5E4DF]">
                 {jobs.slice(0, 6).map((job) => (
                   <tr key={job.job_id} className="group hover:bg-[#F7F6F3]/80 transition-colors">
-                    <td className="py-3.5 px-5 font-mono text-xs text-[#141619]">{job.job_id}</td>
+                    <td className="py-3.5 px-5">
+                      <p className="text-xs font-medium text-[#141619] truncate max-w-[220px]">
+                        {job.song_name || job.job_id}
+                      </p>
+                      <p className="font-mono text-[10px] text-[#686D76]">
+                        {job.take_number && job.job_type !== "reference_ingest"
+                          ? `Take #${job.take_number} · ${job.job_id}`
+                          : job.job_id}
+                      </p>
+                    </td>
                     <td className="py-3.5 px-4 text-xs text-[#5A5E66]">
                       {job.job_type === "reference_ingest" ? "Reference" : "Comparison"}
                     </td>

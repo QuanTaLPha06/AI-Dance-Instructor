@@ -13,6 +13,7 @@ Replaces the legacy global threading.Lock() + connect-per-query bottleneck with:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -24,6 +25,14 @@ from app.core.config import get_settings
 
 TERMINAL_JOB_STATUSES = ("completed", "failed", "cancelled")
 ACTIVE_JOB_STATUSES = ("queued", "processing")
+
+
+def slugify_routine_key(song_name: Optional[str], profile_id: str) -> str:
+    """Normalizes a song title + reference profile ID into a stable routine_key."""
+    raw = (song_name or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")[:64] or "routine"
+    prof = re.sub(r"[^a-zA-Z0-9_-]+", "", (profile_id or "").strip())[:64] or "default"
+    return f"{slug}:{prof}"
 
 
 class MetadataStore:
@@ -172,7 +181,14 @@ class MetadataStore:
                 input_payload_json TEXT,
                 result_storage_key TEXT,
                 video_storage_key TEXT,
+                overlap_video_storage_key TEXT,
                 metrics_json TEXT,
+                song_name TEXT,
+                routine_key TEXT,
+                take_number INTEGER NOT NULL DEFAULT 1,
+                previous_job_id TEXT,
+                resolved_from_last_take_json TEXT,
+                persistent_focus_areas_json TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -189,8 +205,18 @@ class MetadataStore:
                 cur = conn.cursor()
                 for stmt in statements:
                     cur.execute(stmt)
-                # Backwards-compatible column migration for pre-existing local SQLite DBs
+                # Backwards-compatible column migrations for pre-existing local SQLite DBs
                 self._ensure_column(cur, "analysis_jobs", "input_payload_json", "TEXT")
+                self._ensure_column(cur, "analysis_jobs", "song_name", "TEXT")
+                self._ensure_column(cur, "analysis_jobs", "routine_key", "TEXT")
+                self._ensure_column(cur, "analysis_jobs", "take_number", "INTEGER NOT NULL DEFAULT 1")
+                self._ensure_column(cur, "analysis_jobs", "previous_job_id", "TEXT")
+                self._ensure_column(cur, "analysis_jobs", "resolved_from_last_take_json", "TEXT")
+                self._ensure_column(cur, "analysis_jobs", "persistent_focus_areas_json", "TEXT")
+                self._ensure_column(cur, "analysis_jobs", "overlap_video_storage_key", "TEXT")
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_job_owner_routine ON analysis_jobs(owner_id, routine_key, take_number)"
+                )
                 conn.commit()
 
     def _ensure_column(self, cur: Any, table: str, column: str, col_type: str) -> None:
@@ -388,6 +414,10 @@ class MetadataStore:
         idempotency_key: Optional[str] = None,
         max_retries: int = 2,
         input_payload: Optional[Dict[str, Any]] = None,
+        song_name: Optional[str] = None,
+        routine_key: Optional[str] = None,
+        take_number: int = 1,
+        previous_job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         payload_json = json.dumps(input_payload) if input_payload is not None else None
@@ -397,11 +427,25 @@ class MetadataStore:
                 self._q(
                     """
                     INSERT INTO analysis_jobs
-                    (job_id, owner_id, profile_id, idempotency_key, job_type, status, stage, pct, retry_count, max_retries, cancel_requested, input_payload_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0, 0, ?, 0, ?, ?, ?)
+                    (job_id, owner_id, profile_id, idempotency_key, job_type, status, stage, pct, retry_count, max_retries, cancel_requested, input_payload_json, song_name, routine_key, take_number, previous_job_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                     """
                 ),
-                (job_id, owner_id, profile_id, idempotency_key, job_type, max_retries, payload_json, now, now),
+                (
+                    job_id,
+                    owner_id,
+                    profile_id,
+                    idempotency_key,
+                    job_type,
+                    max_retries,
+                    payload_json,
+                    song_name,
+                    routine_key,
+                    int(max(1, take_number)),
+                    previous_job_id,
+                    now,
+                    now,
+                ),
             )
             conn.commit()
         return self.get_job(job_id) or {}
@@ -420,7 +464,10 @@ class MetadataStore:
         payload_val = fields.get("input_payload_json")
         res_key_val = fields.get("result_storage_key")
         vid_key_val = fields.get("video_storage_key")
+        overlap_key_val = fields.get("overlap_video_storage_key")
         metrics_val = fields.get("metrics_json")
+        resolved_val = fields.get("resolved_from_last_take_json")
+        persistent_val = fields.get("persistent_focus_areas_json")
         with self._connection() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -436,7 +483,10 @@ class MetadataStore:
                         input_payload_json = COALESCE(?, input_payload_json),
                         result_storage_key = COALESCE(?, result_storage_key),
                         video_storage_key = COALESCE(?, video_storage_key),
+                        overlap_video_storage_key = COALESCE(?, overlap_video_storage_key),
                         metrics_json = COALESCE(?, metrics_json),
+                        resolved_from_last_take_json = COALESCE(?, resolved_from_last_take_json),
+                        persistent_focus_areas_json = COALESCE(?, persistent_focus_areas_json),
                         updated_at = ?
                     WHERE job_id = ?
                     """
@@ -452,7 +502,10 @@ class MetadataStore:
                     payload_val,
                     res_key_val,
                     vid_key_val,
+                    overlap_key_val,
                     metrics_val,
+                    resolved_val,
+                    persistent_val,
                     now,
                     job_id,
                 ),
@@ -486,6 +539,7 @@ class MetadataStore:
         video_storage_key: Optional[str] = None,
         result_storage_key: Optional[str] = None,
         metrics_json: Optional[str] = None,
+        overlap_video_storage_key: Optional[str] = None,
     ) -> bool:
         """
         Atomically marks a job 'completed' ONLY if it was not already cancelled.
@@ -502,13 +556,14 @@ class MetadataStore:
                         stage = 'finalized',
                         pct = 100,
                         video_storage_key = COALESCE(?, video_storage_key),
+                        overlap_video_storage_key = COALESCE(?, overlap_video_storage_key),
                         result_storage_key = COALESCE(?, result_storage_key),
                         metrics_json = COALESCE(?, metrics_json),
                         updated_at = ?
                     WHERE job_id = ? AND status IN ('queued', 'processing') AND cancel_requested = 0
                     """
                 ),
-                (video_storage_key, result_storage_key, metrics_json, now, job_id),
+                (video_storage_key, overlap_video_storage_key, result_storage_key, metrics_json, now, job_id),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -580,6 +635,40 @@ class MetadataStore:
             )
             rows = cur.fetchall()
             return [self._row_to_dict(r, cur) for r in rows if r is not None]  # type: ignore[misc]
+
+    def get_routine_history(
+        self, owner_id: str, routine_key: str, limit: int = 20
+    ) -> List[Dict[str, Any]]:
+        """Returns chronological comparison takes for a specific user's routine_key."""
+        with self._connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self._q(
+                    """
+                    SELECT * FROM analysis_jobs
+                    WHERE owner_id = ? AND routine_key = ? AND job_type != 'reference_ingest'
+                    ORDER BY take_number ASC, created_at ASC
+                    LIMIT ?
+                    """
+                ),
+                (owner_id, routine_key, int(max(1, min(limit, 100)))),
+            )
+            rows = cur.fetchall()
+            return [self._row_to_dict(r, cur) for r in rows if r is not None]  # type: ignore[misc]
+
+    def get_next_take_info(self, owner_id: str, routine_key: str) -> Dict[str, Any]:
+        """Computes the next take_number, previous_job_id, and last 3 takes for a routine."""
+        history = self.get_routine_history(owner_id, routine_key, limit=100)
+        if not history:
+            return {"take_number": 1, "previous_job_id": None, "recent_jobs": []}
+        max_take = max(int(r.get("take_number") or 1) for r in history)
+        completed = [r for r in history if r.get("status") == "completed"]
+        anchor = completed[-1] if completed else history[-1]
+        return {
+            "take_number": max_take + 1,
+            "previous_job_id": anchor.get("job_id"),
+            "recent_jobs": completed[-3:] if completed else history[-3:],
+        }
 
     def delete_user_records(self, owner_id: str) -> Dict[str, int]:
         with self._connection() as conn:

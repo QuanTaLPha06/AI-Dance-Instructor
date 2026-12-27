@@ -4,7 +4,7 @@ import React, { useState } from "react";
 import { ArrowRight, Eye, EyeOff, Loader2, Play, ShieldCheck } from "lucide-react";
 import type { AuthUser } from "../../types/twoStage";
 import { loginUser, registerUser } from "../../lib/secureApi";
-import { BiomechanicalCanvas } from "./BiomechanicalCanvas";
+import { ChoreoStagePreview } from "./ChoreoStagePreview";
 
 interface AuthPanelProps {
   onAuthenticated: (user: AuthUser) => void;
@@ -65,33 +65,36 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
             </div>
           </div>
           <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[#262A31] bg-[#171A1F] font-mono text-[10px] text-[#9CA3AF]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#2D9B98]" />
-            DTW Aligned · 15 fps
+            <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
+            4-Color Checkpoints · Qwen Fix
           </span>
         </div>
 
         <div className="my-8 lg:my-6 space-y-6">
           <div className="space-y-3 max-w-xl">
             <h1 className="text-3xl sm:text-4xl font-semibold tracking-[-0.03em] leading-[1.12] text-white">
-              Precision biomechanical coaching for every phrase.
+              Master any 30-second choreography, beat by beat.
             </h1>
             <p className="text-sm sm:text-[15px] text-[#9CA3AF] leading-relaxed">
-              Compare instructor and student takes side-by-side with Procrustes normalization, Dynamic
-              Time Warping, and calibrated 7-joint deviation analysis.
+              Upload any choreographer clip and your own take. Get Side-by-Side and Overlap videos
+              with Red/Orange/Yellow/Green checkpoints, Qwen AI pose corrections, and song-by-song
+              progress memory.
             </p>
           </div>
 
-          {/* Live animated skeletal stage */}
+          {/* Live real-frame choreography stage */}
           <div className="rounded-xl border border-[#262A31] overflow-hidden bg-[#0E1013] shadow-[0_24px_60px_rgba(0,0,0,0.45)]">
             <div className="px-3.5 py-2 border-b border-[#262A31] bg-[#171A1F] flex items-center justify-between text-[10px] font-mono text-[#9CA3AF]">
-              <span className="truncate">Teentaal Hastak &amp; Tatkar — Phrase 1</span>
-              <div className="flex items-center gap-3 shrink-0">
-                <span className="text-[#5EEAD4]">7-Joint Model</span>
-                <span className="hidden sm:inline">Mirror Auto-Aligned</span>
+              <span className="truncate">Midnight Pulse — 30s Hip-Hop Chorus · Take #3</span>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <span className="text-[#22C55E]">● &lt;8°</span>
+                <span className="text-[#EAB308]">● 8-15°</span>
+                <span className="text-[#F97316]">● 15-25°</span>
+                <span className="text-[#EF4444]">● &gt;25°</span>
               </div>
             </div>
             <div className="aspect-[16/9] max-h-[340px] w-full">
-              <BiomechanicalCanvas mode="split" showSkeleton isPlaying />
+              <ChoreoStagePreview mode="side_by_side" showCheckpoints compact />
             </div>
           </div>
 
@@ -102,24 +105,24 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
               className="studio-btn-primary inline-flex items-center gap-2 px-5 py-2.5 text-sm"
             >
               <Play className="w-4 h-4 fill-current" />
-              Explore Interactive Studio Demo
+              Explore Live 30s Demo
             </button>
-            <span className="text-xs text-[#9CA3AF]">No account required · Pre-loaded Kathak session</span>
+            <span className="text-xs text-[#9CA3AF]">No account required · Side-by-Side, Overlap &amp; Qwen Fix</span>
           </div>
         </div>
 
         <dl className="grid grid-cols-3 gap-4 pt-6 border-t border-[#262A31] max-w-lg">
           <div>
-            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Alignment</dt>
-            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">Soft-DTW</dd>
+            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Checkpoints</dt>
+            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">4-Color HUD</dd>
           </div>
           <div>
-            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Calibration</dt>
-            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">7 Joints</dd>
+            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Visual Fix</dt>
+            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">Qwen Edit</dd>
           </div>
           <div>
-            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Audio Sync</dt>
-            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">atempo Lock</dd>
+            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Progress</dt>
+            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">Song Memory</dd>
           </div>
         </dl>
       </section>

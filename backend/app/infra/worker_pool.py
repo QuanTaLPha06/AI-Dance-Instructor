@@ -26,7 +26,7 @@ from fastapi import HTTPException, status
 
 from app.core.config import get_settings, redact_sensitive
 from app.infra.audit_logger import log_audit_event, track_resource_usage
-from app.infra.database import MetadataStore
+from app.infra.database import MetadataStore, slugify_routine_key
 from app.infra.openrouter_client import OpenRouterCoachClient, get_enabled_openrouter_client
 from app.infra.storage import LocalObjectStorage, S3ObjectStorage, build_object_storage
 from app.pipeline.comparison_video_renderer import (
@@ -292,15 +292,27 @@ class HardenedPipelineCoordinator:
         render_profile: RenderProfile = RenderProfile.DETAILED_ANALYSIS,
         audio_mode: AudioMode = AudioMode.AUTO,
         idempotency_key: Optional[str] = None,
+        song_name: Optional[str] = None,
+        render_mode: str = "side_by_side",
     ) -> Dict[str, Any]:
         if idempotency_key:
             existing = self.db.find_job_by_idempotency_key(owner_id, idempotency_key)
             if existing:
                 return existing
 
+        ref_row = self.db.get_reference_profile(profile_id)
+        resolved_song = (song_name or "").strip() or (
+            str(ref_row.get("dancer_name") or "").strip() if ref_row else "Routine"
+        )
+        routine_key = slugify_routine_key(resolved_song, profile_id)
+        take_info = self.db.get_next_take_info(owner_id, routine_key)
+        take_number = int(take_info["take_number"])
+        previous_job_id = take_info["previous_job_id"]
+
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         rp_val = render_profile.value if isinstance(render_profile, RenderProfile) else str(render_profile)
         am_val = audio_mode.value if isinstance(audio_mode, AudioMode) else str(audio_mode)
+        rm_val = render_mode if render_mode in {"side_by_side", "overlap", "both"} else "side_by_side"
         payload = {
             "owner_id": owner_id,
             "profile_id": profile_id,
@@ -308,6 +320,11 @@ class HardenedPipelineCoordinator:
             "render_video": bool(render_video),
             "render_profile": rp_val,
             "audio_mode": am_val,
+            "render_mode": rm_val,
+            "song_name": resolved_song,
+            "routine_key": routine_key,
+            "take_number": take_number,
+            "previous_job_id": previous_job_id,
         }
         job_row = self.db.create_job(
             job_id=job_id,
@@ -316,6 +333,10 @@ class HardenedPipelineCoordinator:
             job_type="compare_and_render" if render_video else "compare_only",
             idempotency_key=idempotency_key,
             input_payload=payload,
+            song_name=resolved_song,
+            routine_key=routine_key,
+            take_number=take_number,
+            previous_job_id=previous_job_id,
         )
         self.event_bus.publish(job_id, {"job_id": job_id, "status": "queued", "stage": "queued", "pct": 0})
         local_evt = threading.Event()
@@ -323,7 +344,14 @@ class HardenedPipelineCoordinator:
             self._cancel_signals[job_id] = local_evt
 
         self.inference_pool.submit(self._execute_with_timeout, job_id, payload, local_evt)
-        log_audit_event("job_submitted", owner_id, "analysis_job", job_id, "queued", {"profile_id": profile_id})
+        log_audit_event(
+            "job_submitted",
+            owner_id,
+            "analysis_job",
+            job_id,
+            "queued",
+            {"profile_id": profile_id, "routine_key": routine_key, "take_number": take_number},
+        )
         return job_row
 
     def cancel_job(self, job_id: str, owner_id: str) -> Dict[str, Any]:
@@ -466,10 +494,15 @@ class HardenedPipelineCoordinator:
             with track_resource_usage() as metrics:
                 # Enforce hard timeout on Stage 2 inference as well as Stage 3 rendering (fixes P1-11)
                 fut = self.stage2_pool.submit(self._run_inference_and_render, job_id, payload, cancel_evt)
-                video_key = fut.result(timeout=self.settings.job_timeout_sec * 2)
+                res_tuple = fut.result(timeout=self.settings.job_timeout_sec * 2)
+            if isinstance(res_tuple, tuple):
+                video_key, overlap_video_key = res_tuple
+            else:
+                video_key, overlap_video_key = res_tuple, None
             completed = self.db.atomic_complete_job(
                 job_id,
                 video_storage_key=video_key,
+                overlap_video_storage_key=overlap_video_key,
                 metrics_json=json.dumps(metrics),
             )
             if completed:
@@ -493,17 +526,43 @@ class HardenedPipelineCoordinator:
         finally:
             self._cleanup_signal(job_id)
 
+    def _load_previous_take_summary(
+        self, owner_id: str, previous_job_id: Optional[str]
+    ) -> Optional[Dict[str, Any]]:
+        if not previous_job_id:
+            return None
+        prev_row = self.db.get_job(previous_job_id)
+        if not prev_row or prev_row.get("owner_id") != owner_id or not prev_row.get("result_storage_key"):
+            return None
+        try:
+            raw = self.storage.get_bytes(prev_row["result_storage_key"], expected_owner_id=owner_id)
+            prev_payload = json.loads(raw.decode("utf-8"))
+            fb = prev_payload.get("feedback") or {}
+            return {
+                "job_id": previous_job_id,
+                "take_number": int(prev_row.get("take_number") or 1),
+                "overall_score": fb.get("overall_score"),
+                "top_corrections": (fb.get("immediate_corrections") or [])[:4],
+            }
+        except Exception:
+            return None
+
     def _run_inference_and_render(
         self,
         job_id: str,
         payload: Dict[str, Any],
         cancel_evt: _DbCancelEvent,
-    ) -> Optional[str]:
+    ) -> tuple[Optional[str], Optional[str]]:
         owner_id = payload["owner_id"]
         profile_id = payload["profile_id"]
         stu_key = payload["student_video_storage_key"]
         render_profile = RenderProfile(payload.get("render_profile", RenderProfile.DETAILED_ANALYSIS.value))
         audio_mode = AudioMode(payload.get("audio_mode", AudioMode.AUTO.value))
+        render_mode = payload.get("render_mode", "side_by_side")
+        song_name = payload.get("song_name")
+        routine_key = payload.get("routine_key")
+        take_number = int(payload.get("take_number") or 1)
+        previous_job_id = payload.get("previous_job_id")
 
         if cancel_evt.is_set():
             raise RenderingCancelledError()
@@ -571,6 +630,7 @@ class HardenedPipelineCoordinator:
         )
 
         self._emit_progress(job_id, "coaching", 68)
+        prev_summary = self._load_previous_take_summary(owner_id, previous_job_id)
         coach_client: Optional[OpenRouterCoachClient] = None
         if self.settings.openrouter_enabled and not os.getenv("PYTEST_CURRENT_TEST"):
             coach_client = get_enabled_openrouter_client(self.settings)
@@ -579,7 +639,67 @@ class HardenedPipelineCoordinator:
             llm_summary_fn=coach_client.generate_session_summary if coach_client else None,
             llm_batch_fn=coach_client.generate_batched_coaching if coach_client else None,
             llm_model_name=coach_client.model if coach_client else None,
-        ).generate_feedback(comp_report)
+        ).generate_feedback(
+            comp_report,
+            song_name=song_name,
+            routine_key=routine_key,
+            take_number=take_number,
+            previous_job_id=previous_job_id,
+            previous_take_summary=prev_summary,
+        )
+
+        # Optional honest Qwen keyframe previews on top 2-3 worst (Red/Orange) frames
+        if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("HF_TOKEN"):
+            from app.pipeline.qwen_pose_corrector import generate_honest_keyframe_fix
+            import cv2
+
+            worst = [c for c in fb_report.immediate_corrections if c.angular_deviation >= 15.0][:3]
+            if worst:
+                cap = cv2.VideoCapture(str(stu_local_path))
+                try:
+                    for idx_q, item in enumerate(worst):
+                        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(item.timestamp) * 1000.0))
+                        ok_f, frame_bgr = cap.read()
+                        if not ok_f or frame_bgr is None:
+                            item.qwen_preview_status = "unavailable"
+                            continue
+                        q_res = generate_honest_keyframe_fix(
+                            student_frame_bgr=frame_bgr,
+                            joint_name=item.joint_name,
+                            student_angle=item.student_angle,
+                            target_angle=item.reference_angle,
+                            deviation_deg=item.angular_deviation,
+                        )
+                        item.qwen_preview_status = q_res["qwen_preview_status"]
+                        item.qwen_verified_delta_deg = q_res.get("verified_delta_deg")
+                        if q_res.get("original_png_bytes"):
+                            ok_key = self.storage.put_bytes(
+                                q_res["original_png_bytes"],
+                                owner_id=owner_id,
+                                category="reports",
+                                filename=f"{job_id}_qwen_{idx_q}_orig.png",
+                            )
+                            item.qwen_original_url = ok_key
+                        if q_res.get("corrected_png_bytes"):
+                            ck_key = self.storage.put_bytes(
+                                q_res["corrected_png_bytes"],
+                                owner_id=owner_id,
+                                category="reports",
+                                filename=f"{job_id}_qwen_{idx_q}_fixed.png",
+                            )
+                            item.qwen_preview_url = ck_key
+                finally:
+                    cap.release()
+        else:
+            for item in fb_report.immediate_corrections:
+                if item.angular_deviation >= 15.0:
+                    item.qwen_preview_status = "unavailable"
+
+        self.db.update_job(
+            job_id,
+            resolved_from_last_take_json=json.dumps(fb_report.resolved_from_last_take),
+            persistent_focus_areas_json=json.dumps(fb_report.persistent_focus_areas),
+        )
 
         result_payload = {
             "comparison": comp_report.model_dump(),
@@ -596,8 +716,9 @@ class HardenedPipelineCoordinator:
         if cancel_evt.is_set():
             raise RenderingCancelledError()
 
-        # Stage 3: Separated Video Rendering Worker (emits aligned_video_timestamp_s)
+        # Stage 3: Separated Video Rendering Worker (Side-by-Side and/or Overlap)
         video_key: Optional[str] = None
+        overlap_video_key: Optional[str] = None
         if payload.get("render_video") and ref_row.get("meta_storage_key"):
             inst_video_key = ref_meta.source_video.file_path
             if inst_video_key.startswith(f"users/{ref_row['owner_id']}/"):
@@ -605,42 +726,79 @@ class HardenedPipelineCoordinator:
                 self._emit_progress(job_id, "rendering", 85)
 
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    tmp_mp4 = Path(tmpdir) / f"{job_id}_comparison.mp4"
                     renderer = ComparisonVideoRenderer()
-                    fut = self.render_pool.submit(
-                        renderer.render,
-                        instructor_video_path=inst_local,
-                        student_video_path=stu_local_path,
-                        output_path=tmp_mp4,
-                        warp_path=warp_path,
-                        ref_arrays=ref_arrays,
-                        stu_landmarks_2d=stu_seq.landmarks_2d,
-                        stu_timestamps_sec=stu_seq.timestamps_sec,
-                        stu_joint_angles=stu_seq.joint_angles,
-                        stu_valid_mask=stu_seq.valid_frame_mask,
-                        stu_landmark_confidence=stu_seq.landmark_confidence,
-                        stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
-                        ref_scaled_size=(ref_meta.sampling_plan.scaled_width, ref_meta.sampling_plan.scaled_height),
-                        comparison_report=comp_report,
-                        feedback_report=fb_report,
-                        config=RenderConfig(
-                            profile=render_profile,
-                            audio_mode=audio_mode,
-                        ),
-                        cancel_event=cancel_evt,
-                    )
-                    render_res = fut.result(timeout=self.settings.job_timeout_sec)
-                    video_key = self.storage.put_file(
-                        tmp_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4"
-                    )
-                    # Attach timeline sync map (student_timestamp_s -> aligned_video_timestamp_s) to report
-                    if getattr(render_res, "aligned_events", None):
-                        result_payload["render_result"] = render_res.model_dump()
-                        self.storage.put_bytes(
-                            json.dumps(result_payload).encode("utf-8"),
-                            owner_id=owner_id,
-                            category="reports",
-                            filename=f"{job_id}_report.json",
+                    if render_mode in ("side_by_side", "both"):
+                        tmp_mp4 = Path(tmpdir) / f"{job_id}_comparison.mp4"
+                        fut = self.render_pool.submit(
+                            renderer.render,
+                            instructor_video_path=inst_local,
+                            student_video_path=stu_local_path,
+                            output_path=tmp_mp4,
+                            warp_path=warp_path,
+                            ref_arrays=ref_arrays,
+                            stu_landmarks_2d=stu_seq.landmarks_2d,
+                            stu_timestamps_sec=stu_seq.timestamps_sec,
+                            stu_joint_angles=stu_seq.joint_angles,
+                            stu_valid_mask=stu_seq.valid_frame_mask,
+                            stu_landmark_confidence=stu_seq.landmark_confidence,
+                            stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
+                            ref_scaled_size=(ref_meta.sampling_plan.scaled_width, ref_meta.sampling_plan.scaled_height),
+                            comparison_report=comp_report,
+                            feedback_report=fb_report,
+                            config=RenderConfig(
+                                profile=render_profile,
+                                audio_mode=audio_mode,
+                                render_mode=render_mode,
+                                song_name=song_name,
+                            ),
+                            cancel_event=cancel_evt,
                         )
+                        render_res = fut.result(timeout=self.settings.job_timeout_sec)
+                        video_key = self.storage.put_file(
+                            tmp_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4"
+                        )
+                        if getattr(render_res, "aligned_events", None):
+                            result_payload["render_result"] = render_res.model_dump()
 
-        return video_key
+                    if render_mode in ("overlap", "both"):
+                        tmp_ov = Path(tmpdir) / f"{job_id}_overlap.mp4"
+                        fut_ov = self.render_pool.submit(
+                            renderer.render,
+                            instructor_video_path=inst_local,
+                            student_video_path=stu_local_path,
+                            output_path=tmp_ov,
+                            warp_path=warp_path,
+                            ref_arrays=ref_arrays,
+                            stu_landmarks_2d=stu_seq.landmarks_2d,
+                            stu_timestamps_sec=stu_seq.timestamps_sec,
+                            stu_joint_angles=stu_seq.joint_angles,
+                            stu_valid_mask=stu_seq.valid_frame_mask,
+                            stu_landmark_confidence=stu_seq.landmark_confidence,
+                            stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
+                            ref_scaled_size=(ref_meta.sampling_plan.scaled_width, ref_meta.sampling_plan.scaled_height),
+                            comparison_report=comp_report,
+                            feedback_report=fb_report,
+                            config=RenderConfig(
+                                profile=RenderProfile.OVERLAP,
+                                audio_mode=audio_mode,
+                                render_mode=render_mode,
+                                song_name=song_name,
+                            ),
+                            cancel_event=cancel_evt,
+                        )
+                        ov_res = fut_ov.result(timeout=self.settings.job_timeout_sec)
+                        overlap_video_key = self.storage.put_file(
+                            tmp_ov, owner_id=owner_id, category="renders", filename=f"{job_id}_overlap.mp4"
+                        )
+                        if video_key is None:
+                            video_key = overlap_video_key
+                        result_payload["overlap_render_result"] = ov_res.model_dump()
+
+                    self.storage.put_bytes(
+                        json.dumps(result_payload).encode("utf-8"),
+                        owner_id=owner_id,
+                        category="reports",
+                        filename=f"{job_id}_report.json",
+                    )
+
+        return video_key, overlap_video_key

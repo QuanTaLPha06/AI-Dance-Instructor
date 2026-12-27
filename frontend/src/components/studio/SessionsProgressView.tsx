@@ -194,8 +194,8 @@ export function SessionsProgressView({
             <table className="w-full text-left text-sm">
               <thead className="bg-[#F7F6F3] text-[11px] font-medium uppercase tracking-wider text-[#5A5E66] border-b border-[#E5E4DF]">
                 <tr>
-                  <th className="py-2.5 px-5">Job ID</th>
-                  <th className="py-2.5 px-4">Reference</th>
+                  <th className="py-2.5 px-5">Song / Routine</th>
+                  <th className="py-2.5 px-4">Take</th>
                   <th className="py-2.5 px-4">Type</th>
                   <th className="py-2.5 px-4">Status</th>
                   <th className="py-2.5 px-4">Retries</th>
@@ -206,8 +206,15 @@ export function SessionsProgressView({
               <tbody className="divide-y divide-[#E5E4DF]">
                 {filtered.map((job) => (
                   <tr key={job.job_id} className="hover:bg-[#F7F6F3]/80 transition-colors">
-                    <td className="py-3.5 px-5 font-mono text-xs text-[#141619]">{job.job_id}</td>
-                    <td className="py-3.5 px-4 font-mono text-xs text-[#5A5E66]">{job.profile_id}</td>
+                    <td className="py-3.5 px-5">
+                      <p className="text-xs font-medium text-[#141619] truncate max-w-[230px]">
+                        {job.song_name || job.job_id}
+                      </p>
+                      <p className="font-mono text-[10px] text-[#686D76]">{job.job_id}</p>
+                    </td>
+                    <td className="py-3.5 px-4 font-mono text-xs text-[#5A5E66]">
+                      {job.job_type === "reference_ingest" ? "Ref" : `Take #${job.take_number || 1}`}
+                    </td>
                     <td className="py-3.5 px-4 text-xs text-[#5A5E66]">
                       {job.job_type === "reference_ingest" ? "Reference" : "Comparison"}
                     </td>

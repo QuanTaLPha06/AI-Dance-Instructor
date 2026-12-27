@@ -2,7 +2,8 @@ export type StudioView = "overview" | "practice" | "review" | "library" | "sessi
 
 export type TwoStageScreen = 1 | 2 | 3 | 4 | 5 | 6;
 
-export type RenderProfile = "detailed_analysis" | "overlay" | "side_by_side";
+export type RenderProfile = "detailed_analysis" | "overlay" | "side_by_side" | "overlap";
+export type RenderMode = "side_by_side" | "overlap" | "both";
 export type AudioMode = "auto" | "student" | "instructor" | "none";
 
 export interface AuthUser {
@@ -35,6 +36,12 @@ export interface ReferenceSummaryItem {
 export interface SecureJobSummary {
   job_id: string;
   profile_id: string;
+  song_name?: string | null;
+  routine_key?: string | null;
+  take_number?: number;
+  previous_job_id?: string | null;
+  resolved_from_last_take?: string[];
+  persistent_focus_areas?: string[];
   job_type: string;
   status: "queued" | "processing" | "completed" | "failed" | "cancelled";
   stage: string;
@@ -43,8 +50,16 @@ export interface SecureJobSummary {
   error_message: string | null;
   report_download_url: string | null;
   video_download_url: string | null;
+  overlap_video_download_url?: string | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface RoutineHistoryResponse {
+  routine_key: string;
+  song_name: string | null;
+  take_count: number;
+  takes: Array<SecureJobSummary & { overall_score?: number | null }>;
 }
 
 export interface JointDeviationStat {
@@ -176,6 +191,13 @@ export interface FeedbackCorrectionItem {
   timestamp: number;
   reference_timestamp: number;
   aligned_video_timestamp_s?: number | null;
+  beat_number?: number | null;
+  checkpoint_tier?: "green" | "yellow" | "orange" | "red" | null;
+  checkpoint_color_hex?: string | null;
+  qwen_preview_status?: "verified" | "unavailable" | "skipped" | null;
+  qwen_original_url?: string | null;
+  qwen_preview_url?: string | null;
+  qwen_verified_delta_deg?: number | null;
   correction_target: string;
   suggested_correction: string;
   practice_recommendation: string;
@@ -185,6 +207,10 @@ export interface DanceFeedbackReport {
   report_version: string;
   genre: string;
   reference_profile_id: string;
+  song_name?: string | null;
+  routine_key?: string | null;
+  take_number?: number;
+  previous_job_id?: string | null;
   overall_score: number;
   movement_accuracy_score: number;
   alignment_confidence_score: number;
@@ -206,6 +232,8 @@ export interface DanceFeedbackReport {
     instructions: string;
     based_on_metric: string;
   }>;
+  resolved_from_last_take?: string[];
+  persistent_focus_areas?: string[];
   used_llm_phrasing?: boolean;
   coach_summary?: string | null;
   llm_model_used?: string | null;
@@ -236,13 +264,41 @@ export interface RenderResult {
 
 export interface ComparisonMediaPayload {
   job_id: string;
+  song_name?: string | null;
+  routine_key?: string | null;
+  take_number?: number;
+  previous_job_id?: string | null;
+  resolved_from_last_take?: string[];
+  persistent_focus_areas?: string[];
   status: string;
   video_url: string | null;
+  overlap_video_url?: string | null;
   report: {
     comparison: ComparisonReport;
     feedback: DanceFeedbackReport;
     render_result?: RenderResult;
+    overlap_render_result?: RenderResult;
   } | null;
+}
+
+/** Strict 4-color universal checkpoint palette (Green / Yellow / Orange / Red). */
+export const CHECKPOINT_PALETTE_4 = [
+  { tier: "green", label: "Green", desc: "Locked in", hex: "#22C55E", range: "< 8°" },
+  { tier: "yellow", label: "Yellow", desc: "Minor drift", hex: "#EAB308", range: "8°–15°" },
+  { tier: "orange", label: "Orange", desc: "Moderate off-form", hex: "#F97316", range: "15°–25°" },
+  { tier: "red", label: "Red", desc: "Major error", hex: "#EF4444", range: "> 25°" },
+] as const;
+
+export function getCheckpointColor4(deviationDeg: number): {
+  tier: "green" | "yellow" | "orange" | "red";
+  label: string;
+  hex: string;
+} {
+  const d = Math.abs(deviationDeg);
+  if (d < 8) return { tier: "green", label: "Locked in", hex: "#22C55E" };
+  if (d < 15) return { tier: "yellow", label: "Minor drift", hex: "#EAB308" };
+  if (d < 25) return { tier: "orange", label: "Off-form", hex: "#F97316" };
+  return { tier: "red", label: "Major error", hex: "#EF4444" };
 }
 
 export const SEVERITY_PALETTE = [

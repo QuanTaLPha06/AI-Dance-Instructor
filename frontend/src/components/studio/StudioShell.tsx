@@ -120,7 +120,7 @@ export function StudioShell({
   };
 
   const handleOpenSampleDemo = () => {
-    setActiveReviewJobId("demo_kathak_run_06");
+    setActiveReviewJobId("demo_midnight_take_03");
     handleNavigate("review");
   };
 
@@ -160,7 +160,7 @@ export function StudioShell({
             Demo Mode
           </p>
           <p className="text-[11px] text-[#5A5E66] leading-snug">
-            Exploring pre-loaded Kathak session data.
+            Exploring pre-loaded 30s choreography session (Take #3 vs Take #2).
           </p>
           <button
             type="button"
@@ -276,6 +276,7 @@ export function StudioShell({
             <PracticeStudioView
               key={selectedProfileId || "new"}
               references={references}
+              existingJobs={jobs}
               initialProfileId={selectedProfileId}
               demoMode={demoMode}
               onRequireAuth={onRequestAuth || onSignedOut}
@@ -289,7 +290,7 @@ export function StudioShell({
           {view === "review" && (
             <PerformanceReviewView
               jobId={activeReviewJobId}
-              demoMode={demoMode || activeReviewJobId === "demo_kathak_run_06"}
+              demoMode={demoMode || Boolean(activeReviewJobId?.startsWith("demo_"))}
               onStartNewSession={() => handleStartPractice()}
             />
           )}

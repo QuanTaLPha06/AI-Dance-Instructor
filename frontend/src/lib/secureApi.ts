@@ -4,7 +4,9 @@ import type {
   AuthUser,
   ComparisonMediaPayload,
   ReferenceSummaryItem,
+  RenderMode,
   RenderProfile,
+  RoutineHistoryResponse,
   SecureJobSummary,
 } from "../types/twoStage";
 
@@ -266,8 +268,10 @@ export async function createReferenceJob(params: {
 export async function createComparisonJob(params: {
   profileId: string;
   studentVideoObjectKey: string;
+  songName?: string;
   renderVideo?: boolean;
   renderProfile?: RenderProfile;
+  renderMode?: RenderMode;
   audioMode?: AudioMode;
   idempotencyKey?: string;
 }): Promise<SecureJobSummary> {
@@ -279,11 +283,19 @@ export async function createComparisonJob(params: {
     body: JSON.stringify({
       profile_id: params.profileId,
       student_video_object_key: params.studentVideoObjectKey,
+      song_name: params.songName || undefined,
       render_video: params.renderVideo ?? true,
       render_profile: params.renderProfile || "detailed_analysis",
+      render_mode: params.renderMode || "side_by_side",
       audio_mode: params.audioMode || "auto",
     }),
   });
+}
+
+export async function getRoutineHistory(routineKey: string): Promise<RoutineHistoryResponse> {
+  return apiFetch<RoutineHistoryResponse>(
+    `/api/v1/secure/routines/${encodeURIComponent(routineKey)}/history`
+  );
 }
 
 export async function listJobs(): Promise<SecureJobSummary[]> {

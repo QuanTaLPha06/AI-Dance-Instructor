@@ -15,8 +15,14 @@ import {
 } from "lucide-react";
 import { getComparisonMedia, resolveApiUrl } from "../../lib/secureApi";
 import { DEMO_REVIEW_PAYLOAD } from "../../lib/demoData";
-import { SEVERITY_PALETTE, type ComparisonMediaPayload } from "../../types/twoStage";
-import { BiomechanicalCanvas } from "./BiomechanicalCanvas";
+import {
+  CHECKPOINT_PALETTE_4,
+  getCheckpointColor4,
+  type ComparisonMediaPayload,
+  type FeedbackCorrectionItem,
+} from "../../types/twoStage";
+import { ChoreoStagePreview } from "./ChoreoStagePreview";
+import { QwenFixDrawer } from "./QwenFixDrawer";
 
 interface PerformanceReviewViewProps {
   jobId: string | null;
@@ -38,14 +44,16 @@ export function PerformanceReviewView({
   const [error, setError] = useState<string | null>(null);
 
   const [playbackRate, setPlaybackRate] = useState(1);
-  const [isPlaying, setIsPlaying] = useState(isDemoSession);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
-  const [currentTime, setCurrentTime] = useState(isDemoSession ? 6.4 : 0);
-  const [videoDuration, setVideoDuration] = useState(16.0);
-  const [stageMode, setStageMode] = useState<"split" | "overlay">("split");
-  const [showSkeleton, setShowSkeleton] = useState(true);
+  const [currentTime, setCurrentTime] = useState(isDemoSession ? 12.6 : 0);
+  const [videoDuration, setVideoDuration] = useState(30.0);
+  const [stageMode, setStageMode] = useState<"side_by_side" | "overlap">("side_by_side");
+  const [overlapOpacity, setOverlapOpacity] = useState(0.42);
+  const [showCheckpoints, setShowCheckpoints] = useState(true);
+  const [qwenDrawerItem, setQwenDrawerItem] = useState<FeedbackCorrectionItem | null>(null);
   const [activeTab, setActiveTab] = useState<"corrections" | "joints" | "segments">("corrections");
-  const [severityFilter, setSeverityFilter] = useState<"all" | "critical" | "moderate" | "minor">("all");
+  const [severityFilter, setSeverityFilter] = useState<"all" | "red" | "orange" | "yellow" | "green">("all");
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
@@ -80,10 +88,18 @@ export function PerformanceReviewView({
   const comp = report?.comparison;
   const fb = report?.feedback;
   const alignedEvents = report?.render_result?.aligned_events || [];
-  const videoSrc = payload?.video_url ? resolveApiUrl(payload.video_url) : null;
+  const sideBySideVideoSrc = payload?.video_url ? resolveApiUrl(payload.video_url) : null;
+  const overlapVideoSrc = payload?.overlap_video_url ? resolveApiUrl(payload.overlap_video_url) : null;
+  const videoSrc = stageMode === "overlap" && overlapVideoSrc ? overlapVideoSrc : sideBySideVideoSrc;
   const duration = videoSrc
     ? videoDuration
-    : comp?.overall_performance?.reference_duration_sec || report?.render_result?.duration_sec || 16.0;
+    : comp?.overall_performance?.reference_duration_sec || report?.render_result?.duration_sec || 30.0;
+  const takeNumber = payload?.take_number || fb?.take_number || 1;
+  const songName = payload?.song_name || fb?.song_name || "Midnight Pulse — 30s Hip-Hop Chorus";
+  const resolvedMemory =
+    (payload?.resolved_from_last_take?.length ? payload.resolved_from_last_take : fb?.resolved_from_last_take) || [];
+  const persistentMemory =
+    (payload?.persistent_focus_areas?.length ? payload.persistent_focus_areas : fb?.persistent_focus_areas) || [];
 
   // Smooth RAF clock when playing the interactive skeletal canvas stage (demo or pre-MP4)
   useEffect(() => {
@@ -167,7 +183,7 @@ export function PerformanceReviewView({
         e.preventDefault();
         seekTo(currentTime + 0.5);
       } else if (e.key.toLowerCase() === "s") {
-        setShowSkeleton((v) => !v);
+        setShowCheckpoints((v) => !v);
       } else if (e.key.toLowerCase() === "m") {
         toggleMute();
       }
@@ -203,9 +219,8 @@ export function PerformanceReviewView({
     const all = fb?.immediate_corrections || [];
     if (severityFilter === "all") return all;
     return all.filter((c) => {
-      const s = c.severity.toLowerCase();
-      if (severityFilter === "critical") return s === "critical" || s === "severe";
-      return s === severityFilter;
+      const tier = c.checkpoint_tier || getCheckpointColor4(c.angular_deviation).tier;
+      return tier === severityFilter;
     });
   }, [fb, severityFilter]);
 
@@ -258,14 +273,17 @@ export function PerformanceReviewView({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-[11px] text-[#5A5E66]">{payload?.job_id}</span>
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#141619] text-white text-[10px] font-mono font-medium">
+              Take #{takeNumber}
+            </span>
             {isDemoSession && (
               <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#F7EBE7] text-[#B85038] text-[10px] font-mono font-medium uppercase tracking-wide">
-                Interactive Demo
+                Live 30s Demo
               </span>
             )}
           </div>
           <h1 className="text-2xl font-semibold tracking-[-0.025em] text-[#141619] mt-0.5">
-            Performance Review
+            {isDemoSession ? songName : payload?.song_name || "Performance Review"}
           </h1>
         </div>
         <div className="flex items-center gap-2">
@@ -284,10 +302,53 @@ export function PerformanceReviewView({
             onClick={onStartNewSession}
             className="studio-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs"
           >
-            New Practice Take
+            Upload Next Take
           </button>
         </div>
       </header>
+
+      {/* Routine Memory Banner (Compared to Your Last Take) */}
+      {takeNumber >= 2 && (resolvedMemory.length > 0 || persistentMemory.length > 0) && (
+        <section
+          aria-label="Compared to your last take"
+          className="studio-card p-4 border-l-4 border-l-[#22C55E] space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-[#141619]">
+              Compared to Take #{takeNumber - 1} · &ldquo;{songName}&rdquo;
+            </p>
+            <span className="font-mono text-[10px] uppercase tracking-wider text-[#5A5E66]">
+              Routine Memory Active
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            {resolvedMemory.length > 0 && (
+              <div className="rounded-lg bg-[#ECFDF5] border border-[#22C55E]/25 px-3 py-2 space-y-1">
+                <p className="font-mono text-[10px] font-semibold uppercase text-[#15803D]">
+                  Fixed From Last Take
+                </p>
+                {resolvedMemory.map((line, i) => (
+                  <p key={i} className="text-[#14532D] leading-snug">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            )}
+            {persistentMemory.length > 0 && (
+              <div className="rounded-lg bg-[#FFF7ED] border border-[#F97316]/30 px-3 py-2 space-y-1">
+                <p className="font-mono text-[10px] font-semibold uppercase text-[#C2410C]">
+                  Still Needs Work
+                </p>
+                {persistentMemory.map((line, i) => (
+                  <p key={i} className="text-[#7C2D12] leading-snug">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Flagship 65 / 35 Split Workspace */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -302,8 +363,8 @@ export function PerformanceReviewView({
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="text-xs font-medium text-white truncate">
                 {isDemoSession
-                  ? "Teentaal Hastak & Tatkar — Phrase 1"
-                  : comp?.overall_performance.reference_profile_id || "Comparison Take"}
+                  ? songName
+                  : payload?.song_name || comp?.overall_performance.reference_profile_id || "Comparison Take"}
               </span>
               {mirrorDetected && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#2B2214] text-[#F5C16C] text-[10px] font-mono border border-[#6E5322]/60 shrink-0">
@@ -313,32 +374,38 @@ export function PerformanceReviewView({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              {/* Split / Overlay Pill */}
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {/* Side-by-Side / Overlap Mode Pill */}
               <div className="inline-flex rounded-md bg-[#0E1013] border border-[#262A31] p-0.5 text-[10px] font-mono">
-                {(["split", "overlay"] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setStageMode(m)}
-                    className={`px-2 py-1 rounded capitalize transition-colors ${
-                      stageMode === m ? "bg-[#262A31] text-white" : "text-[#9CA3AF] hover:text-white"
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  onClick={() => setStageMode("side_by_side")}
+                  className={`px-2 py-1 rounded transition-colors ${
+                    stageMode === "side_by_side" ? "bg-[#262A31] text-white" : "text-[#9CA3AF] hover:text-white"
+                  }`}
+                >
+                  Side-by-Side
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStageMode("overlap")}
+                  className={`px-2 py-1 rounded transition-colors ${
+                    stageMode === "overlap" ? "bg-[#262A31] text-white" : "text-[#9CA3AF] hover:text-white"
+                  }`}
+                >
+                  Overlap
+                </button>
               </div>
               <button
                 type="button"
-                onClick={() => setShowSkeleton((v) => !v)}
+                onClick={() => setShowCheckpoints((v) => !v)}
                 className={`px-2.5 py-1 rounded-md border text-[10px] font-mono transition-colors ${
-                  showSkeleton
-                    ? "border-[#2D6A68] bg-[#162C2B] text-[#5EEAD4]"
+                  showCheckpoints
+                    ? "border-[#22C55E]/60 bg-[#12261C] text-[#86EFAC]"
                     : "border-[#262A31] bg-[#0E1013] text-[#9CA3AF] hover:text-white"
                 }`}
               >
-                Skeleton {showSkeleton ? "ON" : "OFF"}
+                Dots {showCheckpoints ? "ON" : "OFF"}
               </button>
               <button
                 type="button"
@@ -351,7 +418,7 @@ export function PerformanceReviewView({
             </div>
           </div>
 
-          {/* Stage Viewport (real MP4 or live animated BiomechanicalCanvas — never blank black) */}
+          {/* Stage Viewport (real MP4 or real-frame ChoreoStagePreview — zero stick figures) */}
           <div className="aspect-[16/9] bg-[#0E1013] relative">
             {videoSrc ? (
               <video
@@ -360,21 +427,42 @@ export function PerformanceReviewView({
                 muted={isMuted}
                 playsInline
                 onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                onLoadedMetadata={(e) => setVideoDuration(e.currentTarget.duration || 16)}
+                onLoadedMetadata={(e) => setVideoDuration(e.currentTarget.duration || 30)}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 className="w-full h-full object-contain"
               />
             ) : (
-              <BiomechanicalCanvas
+              <ChoreoStagePreview
                 mode={stageMode}
-                showSkeleton={showSkeleton}
-                timeSec={currentTime}
+                showCheckpoints={showCheckpoints}
+                overlapOpacity={overlapOpacity}
+                currentTimeSec={currentTime}
                 durationSec={duration}
-                isPlaying={isPlaying}
+                totalBeats={32}
               />
             )}
           </div>
+
+          {/* Overlap Ghost Opacity Control */}
+          {stageMode === "overlap" && !overlapVideoSrc && (
+            <div className="px-4 py-2 bg-[#14171C] border-t border-[#262A31] flex items-center gap-3 text-[11px] font-mono text-[#9CA3AF]">
+              <span className="shrink-0">Ghost Opacity</span>
+              <input
+                type="range"
+                aria-label="Choreographer ghost opacity"
+                min={0.2}
+                max={0.8}
+                step={0.02}
+                value={overlapOpacity}
+                onChange={(e) => setOverlapOpacity(Number(e.target.value))}
+                className="flex-1 studio-scrubber"
+              />
+              <span className="tabular-nums text-white w-9 text-right">
+                {Math.round(overlapOpacity * 100)}%
+              </span>
+            </div>
+          )}
 
           {/* Heatmap Bar + Scrubber + Custom Transport */}
           <div className="p-4 border-t border-[#262A31] bg-[#14171C] space-y-3">
@@ -479,18 +567,20 @@ export function PerformanceReviewView({
               </div>
             </div>
 
-            {/* Keyboard hint + severity legend */}
+            {/* Keyboard hint + strict 4-color checkpoint legend */}
             <div className="pt-2.5 border-t border-[#262A31] flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#9CA3AF]">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                {SEVERITY_PALETTE.map((lvl) => (
-                  <span key={lvl.level} className="inline-flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: lvl.hex }} />
-                    <span>{lvl.label}</span>
+                {CHECKPOINT_PALETTE_4.map((cp) => (
+                  <span key={cp.tier} className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: cp.hex }} />
+                    <span>
+                      {cp.label} {cp.range}
+                    </span>
                   </span>
                 ))}
               </div>
               <span className="hidden md:inline">
-                Space Play · ←/→ ±0.5s · S Skeleton · M Mute
+                Space Play · ←/→ ±0.5s · S Dots · M Mute
               </span>
             </div>
           </div>
@@ -584,21 +674,21 @@ export function PerformanceReviewView({
               ))}
             </div>
 
-            {/* Severity filter pills on Cues tab */}
+            {/* 4-color filter pills on Cues tab */}
             {activeTab === "corrections" && (
               <div className="px-3.5 py-2.5 border-b border-[#E5E4DF] flex items-center gap-1.5 overflow-x-auto">
-                {(["all", "critical", "moderate", "minor"] as const).map((s) => (
+                {(["all", "red", "orange", "yellow", "green"] as const).map((tier) => (
                   <button
-                    key={s}
+                    key={tier}
                     type="button"
-                    onClick={() => setSeverityFilter(s)}
+                    onClick={() => setSeverityFilter(tier)}
                     className={`px-2.5 py-1 rounded-full text-[11px] font-medium capitalize whitespace-nowrap transition-colors ${
-                      severityFilter === s
+                      severityFilter === tier
                         ? "bg-[#141619] text-white"
                         : "bg-[#F1F0EB] text-[#5A5E66] hover:text-[#141619]"
                     }`}
                   >
-                    {s}
+                    {tier}
                   </button>
                 ))}
               </div>
@@ -607,7 +697,7 @@ export function PerformanceReviewView({
             <div className="max-h-[420px] overflow-y-auto divide-y divide-[#E5E4DF]">
               {activeTab === "corrections" &&
                 (filteredCorrections.length === 0 ? (
-                  <p className="p-5 text-xs text-[#5A5E66]">No cues match this severity filter.</p>
+                  <p className="p-5 text-xs text-[#5A5E66]">No checkpoints match this color filter.</p>
                 ) : (
                   filteredCorrections.map((item, idx) => {
                     const seekT = resolveAlignedSeekTime(
@@ -616,40 +706,52 @@ export function PerformanceReviewView({
                       item.joint_name
                     );
                     const isActive = Math.abs(currentTime - seekT) < 0.85;
-                    const sevColor =
-                      item.severity === "critical" || item.severity === "severe"
-                        ? "#C53030"
-                        : item.severity === "moderate"
-                        ? "#B7791F"
-                        : "#2D6A68";
+                    const cpInfo = getCheckpointColor4(item.angular_deviation);
+                    const cpColor = item.checkpoint_color_hex || cpInfo.hex;
+                    const canOpenQwen = cpInfo.tier === "red" || cpInfo.tier === "orange";
                     return (
-                      <button
+                      <div
                         key={`${item.joint_name}-${idx}`}
-                        type="button"
-                        onClick={() => seekTo(seekT)}
-                        className={`w-full text-left p-4 transition-colors border-l-[3px] space-y-1.5 ${
+                        className={`p-4 transition-colors border-l-[3px] space-y-2 ${
                           isActive ? "bg-[#F7EBE7]/65" : "hover:bg-[#F7F6F3]"
                         }`}
-                        style={{ borderLeftColor: sevColor }}
+                        style={{ borderLeftColor: cpColor }}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-[#141619] capitalize">
-                            {item.joint_name.replaceAll("_", " ")}
-                          </span>
-                          <span
-                            className="font-mono text-[10px] font-semibold tabular-nums px-1.5 py-0.5 rounded text-white"
-                            style={{ backgroundColor: sevColor }}
+                        <button
+                          type="button"
+                          onClick={() => seekTo(seekT)}
+                          className="w-full text-left space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[#141619] capitalize">
+                              {item.joint_name.replaceAll("_", " ")}
+                              {item.beat_number ? ` · Beat ${item.beat_number}` : ""}
+                            </span>
+                            <span
+                              className="font-mono text-[10px] font-semibold tabular-nums px-1.5 py-0.5 rounded text-white"
+                              style={{ backgroundColor: cpColor }}
+                            >
+                              {item.angular_deviation.toFixed(1)}°
+                            </span>
+                          </div>
+                          <p className="font-mono text-[10px] tabular-nums text-[#5A5E66]">
+                            Aligned {seekT.toFixed(2)}s · Raw {item.timestamp.toFixed(2)}s
+                          </p>
+                          <p className="text-xs text-[#5A5E66] leading-relaxed">
+                            {item.suggested_correction}
+                          </p>
+                        </button>
+                        {canOpenQwen && (
+                          <button
+                            type="button"
+                            onClick={() => setQwenDrawerItem(item)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#141619] text-white text-[11px] font-medium hover:bg-[#B85038] transition-colors"
                           >
-                            {item.angular_deviation.toFixed(1)}°
-                          </span>
-                        </div>
-                        <p className="font-mono text-[10px] tabular-nums text-[#5A5E66]">
-                          Aligned {seekT.toFixed(2)}s · Raw {item.timestamp.toFixed(2)}s
-                        </p>
-                        <p className="text-xs text-[#5A5E66] leading-relaxed">
-                          {item.suggested_correction}
-                        </p>
-                      </button>
+                            <Sparkles className="w-3 h-3" />
+                            View Qwen Pose Fix
+                          </button>
+                        )}
+                      </div>
                     );
                   })
                 ))}
@@ -729,6 +831,10 @@ export function PerformanceReviewView({
           </div>
         </aside>
       </div>
+
+      {qwenDrawerItem && (
+        <QwenFixDrawer item={qwenDrawerItem} onClose={() => setQwenDrawerItem(null)} />
+      )}
     </div>
   );
 }

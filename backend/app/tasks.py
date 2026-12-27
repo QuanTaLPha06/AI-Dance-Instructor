@@ -153,6 +153,11 @@ def ingest_reference_task(
 )
 def generate_coaching_feedback_task(
     comparison_report_dict: Dict[str, Any],
+    song_name: Optional[str] = None,
+    routine_key: Optional[str] = None,
+    take_number: int = 1,
+    previous_job_id: Optional[str] = None,
+    previous_take_summary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Isolated LLM coaching task: makes 1 batched JSON OpenRouter call with deterministic fallback."""
     from app.pipeline.dance_comparison_engine import ComparisonReport
@@ -163,7 +168,14 @@ def generate_coaching_feedback_task(
     fb_report = DanceFeedbackEngine(
         llm_batch_fn=coach_client.generate_batched_coaching if coach_client else None,
         llm_model_name=coach_client.model if coach_client else None,
-    ).generate_feedback(comp_report)
+    ).generate_feedback(
+        comp_report,
+        song_name=song_name,
+        routine_key=routine_key,
+        take_number=take_number,
+        previous_job_id=previous_job_id,
+        previous_take_summary=previous_take_summary,
+    )
     return fb_report.model_dump()
 
 
@@ -272,6 +284,11 @@ def analyze_and_render_task(
     render_video: bool = True,
     render_profile: str = RenderProfile.DETAILED_ANALYSIS.value,
     audio_mode: str = AudioMode.AUTO.value,
+    song_name: Optional[str] = None,
+    routine_key: Optional[str] = None,
+    take_number: int = 1,
+    previous_job_id: Optional[str] = None,
+    render_mode: str = "side_by_side",
 ) -> Dict[str, Any]:
     """Full Stage 2 + batched LLM coaching + Stage 3 video rendering Celery task."""
     import numpy as np
@@ -335,11 +352,85 @@ def analyze_and_render_task(
         )
 
         db.atomic_update_progress(job_id, stage="coaching", pct=68)
+        prev_summary: Optional[Dict[str, Any]] = None
+        if previous_job_id:
+            prev_row = db.get_job(previous_job_id)
+            if prev_row and prev_row.get("owner_id") == owner_id and prev_row.get("result_storage_key"):
+                try:
+                    raw_prev = storage.get_bytes(prev_row["result_storage_key"], expected_owner_id=owner_id)
+                    prev_fb = (json.loads(raw_prev.decode("utf-8")) or {}).get("feedback") or {}
+                    prev_summary = {
+                        "job_id": previous_job_id,
+                        "take_number": int(prev_row.get("take_number") or 1),
+                        "overall_score": prev_fb.get("overall_score"),
+                        "top_corrections": (prev_fb.get("immediate_corrections") or [])[:4],
+                    }
+                except Exception:
+                    prev_summary = None
+
         coach_client = get_enabled_openrouter_client(settings) if settings.openrouter_enabled else None
         fb_report = DanceFeedbackEngine(
             llm_batch_fn=coach_client.generate_batched_coaching if coach_client else None,
             llm_model_name=coach_client.model if coach_client else None,
-        ).generate_feedback(comp_report)
+        ).generate_feedback(
+            comp_report,
+            song_name=song_name,
+            routine_key=routine_key,
+            take_number=take_number,
+            previous_job_id=previous_job_id,
+            previous_take_summary=prev_summary,
+        )
+
+        # Honest Qwen keyframe previews on top 2-3 Red/Orange frames (never blocks video render)
+        if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("HF_TOKEN"):
+            from app.pipeline.qwen_pose_corrector import generate_honest_keyframe_fix
+            import cv2
+
+            worst = [c for c in fb_report.immediate_corrections if c.angular_deviation >= 15.0][:3]
+            if worst:
+                cap = cv2.VideoCapture(str(stu_local_path))
+                try:
+                    for idx_q, item in enumerate(worst):
+                        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(item.timestamp) * 1000.0))
+                        ok_f, frame_bgr = cap.read()
+                        if not ok_f or frame_bgr is None:
+                            item.qwen_preview_status = "unavailable"
+                            continue
+                        q_res = generate_honest_keyframe_fix(
+                            student_frame_bgr=frame_bgr,
+                            joint_name=item.joint_name,
+                            student_angle=item.student_angle,
+                            target_angle=item.reference_angle,
+                            deviation_deg=item.angular_deviation,
+                        )
+                        item.qwen_preview_status = q_res["qwen_preview_status"]
+                        item.qwen_verified_delta_deg = q_res.get("verified_delta_deg")
+                        if q_res.get("original_png_bytes"):
+                            item.qwen_original_url = storage.put_bytes(
+                                q_res["original_png_bytes"],
+                                owner_id=owner_id,
+                                category="reports",
+                                filename=f"{job_id}_qwen_{idx_q}_orig.png",
+                            )
+                        if q_res.get("corrected_png_bytes"):
+                            item.qwen_preview_url = storage.put_bytes(
+                                q_res["corrected_png_bytes"],
+                                owner_id=owner_id,
+                                category="reports",
+                                filename=f"{job_id}_qwen_{idx_q}_fixed.png",
+                            )
+                finally:
+                    cap.release()
+        else:
+            for item in fb_report.immediate_corrections:
+                if item.angular_deviation >= 15.0:
+                    item.qwen_preview_status = "unavailable"
+
+        db.update_job(
+            job_id,
+            resolved_from_last_take_json=json.dumps(fb_report.resolved_from_last_take),
+            persistent_focus_areas_json=json.dumps(fb_report.persistent_focus_areas),
+        )
 
         result_payload: Dict[str, Any] = {
             "comparison": comp_report.model_dump(),
@@ -358,37 +449,74 @@ def analyze_and_render_task(
             return {"job_id": job_id, "status": "cancelled"}
 
         video_key: Optional[str] = None
+        overlap_video_key: Optional[str] = None
         if render_video and ref_meta.source_video.file_path.startswith(f"users/{ref_row['owner_id']}/"):
             db.atomic_update_progress(job_id, stage="rendering", pct=85)
             inst_local = storage.get_local_path(
                 ref_meta.source_video.file_path, expected_owner_id=ref_row["owner_id"]
             )
             with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_mp4 = Path(tmpdir) / f"{job_id}_comparison.mp4"
-                render_res = ComparisonVideoRenderer().render(
-                    instructor_video_path=inst_local,
-                    student_video_path=stu_local_path,
-                    output_path=tmp_mp4,
-                    warp_path=warp_path,
-                    ref_arrays=ref_arrays,
-                    stu_landmarks_2d=stu_seq.landmarks_2d,
-                    stu_timestamps_sec=stu_seq.timestamps_sec,
-                    stu_joint_angles=stu_seq.joint_angles,
-                    stu_valid_mask=stu_seq.valid_frame_mask,
-                    stu_landmark_confidence=stu_seq.landmark_confidence,
-                    stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
-                    ref_scaled_size=(ref_meta.sampling_plan.scaled_width, ref_meta.sampling_plan.scaled_height),
-                    comparison_report=comp_report,
-                    feedback_report=fb_report,
-                    config=RenderConfig(
-                        profile=RenderProfile(render_profile),
-                        audio_mode=AudioMode(audio_mode),
-                    ),
-                )
-                video_key = storage.put_file(
-                    tmp_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4"
-                )
-                result_payload["render_result"] = render_res.model_dump()
+                renderer = ComparisonVideoRenderer()
+                if render_mode in ("side_by_side", "both"):
+                    tmp_mp4 = Path(tmpdir) / f"{job_id}_comparison.mp4"
+                    render_res = renderer.render(
+                        instructor_video_path=inst_local,
+                        student_video_path=stu_local_path,
+                        output_path=tmp_mp4,
+                        warp_path=warp_path,
+                        ref_arrays=ref_arrays,
+                        stu_landmarks_2d=stu_seq.landmarks_2d,
+                        stu_timestamps_sec=stu_seq.timestamps_sec,
+                        stu_joint_angles=stu_seq.joint_angles,
+                        stu_valid_mask=stu_seq.valid_frame_mask,
+                        stu_landmark_confidence=stu_seq.landmark_confidence,
+                        stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
+                        ref_scaled_size=(ref_meta.sampling_plan.scaled_width, ref_meta.sampling_plan.scaled_height),
+                        comparison_report=comp_report,
+                        feedback_report=fb_report,
+                        config=RenderConfig(
+                            profile=RenderProfile(render_profile),
+                            audio_mode=AudioMode(audio_mode),
+                            render_mode=render_mode,
+                            song_name=song_name,
+                        ),
+                    )
+                    video_key = storage.put_file(
+                        tmp_mp4, owner_id=owner_id, category="renders", filename=f"{job_id}_comparison.mp4"
+                    )
+                    result_payload["render_result"] = render_res.model_dump()
+
+                if render_mode in ("overlap", "both"):
+                    tmp_ov = Path(tmpdir) / f"{job_id}_overlap.mp4"
+                    ov_res = renderer.render(
+                        instructor_video_path=inst_local,
+                        student_video_path=stu_local_path,
+                        output_path=tmp_ov,
+                        warp_path=warp_path,
+                        ref_arrays=ref_arrays,
+                        stu_landmarks_2d=stu_seq.landmarks_2d,
+                        stu_timestamps_sec=stu_seq.timestamps_sec,
+                        stu_joint_angles=stu_seq.joint_angles,
+                        stu_valid_mask=stu_seq.valid_frame_mask,
+                        stu_landmark_confidence=stu_seq.landmark_confidence,
+                        stu_scaled_size=(stu_plan.scaled_width, stu_plan.scaled_height),
+                        ref_scaled_size=(ref_meta.sampling_plan.scaled_width, ref_meta.sampling_plan.scaled_height),
+                        comparison_report=comp_report,
+                        feedback_report=fb_report,
+                        config=RenderConfig(
+                            profile=RenderProfile.OVERLAP,
+                            audio_mode=AudioMode(audio_mode),
+                            render_mode=render_mode,
+                            song_name=song_name,
+                        ),
+                    )
+                    overlap_video_key = storage.put_file(
+                        tmp_ov, owner_id=owner_id, category="renders", filename=f"{job_id}_overlap.mp4"
+                    )
+                    if video_key is None:
+                        video_key = overlap_video_key
+                    result_payload["overlap_render_result"] = ov_res.model_dump()
+
                 storage.put_bytes(
                     json.dumps(result_payload).encode("utf-8"),
                     owner_id=owner_id,
@@ -396,8 +524,19 @@ def analyze_and_render_task(
                     filename=f"{job_id}_report.json",
                 )
 
-        db.atomic_complete_job(job_id, video_storage_key=video_key, result_storage_key=res_key)
-        return {"job_id": job_id, "status": "completed", "report_storage_key": res_key, "video_storage_key": video_key}
+        db.atomic_complete_job(
+            job_id,
+            video_storage_key=video_key,
+            overlap_video_storage_key=overlap_video_key,
+            result_storage_key=res_key,
+        )
+        return {
+            "job_id": job_id,
+            "status": "completed",
+            "report_storage_key": res_key,
+            "video_storage_key": video_key,
+            "overlap_video_storage_key": overlap_video_key,
+        }
     except RenderingCancelledError:
         db.atomic_cancel_job(job_id)
         return {"job_id": job_id, "status": "cancelled"}

@@ -24,12 +24,14 @@ import {
 import type {
   AudioMode,
   ReferenceSummaryItem,
+  RenderMode,
   RenderProfile,
   SecureJobSummary,
 } from "../../types/twoStage";
 
 interface PracticeStudioViewProps {
   references: ReferenceSummaryItem[];
+  existingJobs?: SecureJobSummary[];
   initialProfileId?: string;
   demoMode?: boolean;
   onRequireAuth?: () => void;
@@ -53,8 +55,16 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `cmp_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+  }
+  return `cmp_${Date.now().toString(36)}`;
+}
+
 export function PracticeStudioView({
   references,
+  existingJobs = [],
   initialProfileId,
   demoMode = false,
   onRequireAuth,
@@ -64,12 +74,13 @@ export function PracticeStudioView({
   const [phase, setPhase] = useState<1 | 2 | 3>(initialProfileId ? 2 : 1);
 
   const [selectedProfileId, setSelectedProfileId] = useState<string>(initialProfileId || "");
+  const [songName, setSongName] = useState<string>("");
   const [refFile, setRefFile] = useState<File | null>(null);
   const [refPreviewUrl, setRefPreviewUrl] = useState<string | null>(null);
   const [refDuration, setRefDuration] = useState<number | null>(null);
   const [refDragOver, setRefDragOver] = useState(false);
-  const [dancerName, setDancerName] = useState("Instructor");
-  const [genre, setGenre] = useState("kathak");
+  const [dancerName, setDancerName] = useState("Choreographer");
+  const [genre, setGenre] = useState("hip_hop");
   const [refUploadPct, setRefUploadPct] = useState<number>(0);
   const [refBusy, setRefBusy] = useState(false);
 
@@ -79,6 +90,7 @@ export function PracticeStudioView({
   const [stuDuration, setStuDuration] = useState<number | null>(null);
   const [stuDragOver, setStuDragOver] = useState(false);
   const [renderProfile, setRenderProfile] = useState<RenderProfile>("detailed_analysis");
+  const [renderMode, setRenderMode] = useState<RenderMode>("both");
   const [audioMode, setAudioMode] = useState<AudioMode>("auto");
   const [stuUploadPct, setStuUploadPct] = useState<number>(0);
   const [stuBusy, setStuBusy] = useState(false);
@@ -289,12 +301,15 @@ export function PracticeStudioView({
     stopCamera();
     try {
       const key = await uploadVideoDirect("student_videos", studentFile, setStuUploadPct);
-      const idemKey = `cmp_${Date.now().toString(36)}`;
+      const idemKey = makeIdempotencyKey();
+      const matchedRef = references.find((r) => r.profile_id === selectedProfileId);
       const job = await createComparisonJob({
         profileId: selectedProfileId,
         studentVideoObjectKey: key,
+        songName: songName.trim() || matchedRef?.dancer_name || "Routine",
         renderVideo: true,
         renderProfile,
+        renderMode,
         audioMode,
         idempotencyKey: idemKey,
       });
@@ -340,6 +355,27 @@ export function PracticeStudioView({
   };
 
   const activeStageIndex = activeJob ? PIPELINE_STAGES.findIndex((s) => s.key === activeJob.stage) : -1;
+  const selectedRef = references.find((r) => r.profile_id === selectedProfileId);
+  const effectiveSongName = songName.trim() || selectedRef?.dancer_name || "";
+  const matchingPriorTakes = effectiveSongName
+    ? existingJobs.filter(
+        (j) =>
+          j.job_type !== "reference_ingest" &&
+          (j.song_name || "").trim().toLowerCase() === effectiveSongName.toLowerCase() &&
+          (!selectedProfileId || j.profile_id === selectedProfileId)
+      )
+    : [];
+  const nextTakeNumber =
+    matchingPriorTakes.length > 0
+      ? Math.max(...matchingPriorTakes.map((j) => j.take_number || 1)) + 1
+      : 1;
+  const knownSongs = Array.from(
+    new Set(
+      existingJobs
+        .map((j) => (j.song_name || "").trim())
+        .filter((s) => s.length > 0)
+    )
+  );
 
   return (
     <div className="space-y-6 animate-stage-in">
@@ -462,7 +498,7 @@ export function PracticeStudioView({
               </div>
               <div>
                 <label htmlFor="ref-genre" className="block text-xs font-medium text-[#141619] mb-1">
-                  Genre
+                  Style
                 </label>
                 <select
                   id="ref-genre"
@@ -470,11 +506,11 @@ export function PracticeStudioView({
                   onChange={(e) => setGenre(e.target.value)}
                   className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619] focus:border-[#B85038] focus:outline-none"
                 >
-                  <option value="kathak">Kathak</option>
-                  <option value="indian_classical">Indian Classical / Bharatanatyam</option>
-                  <option value="western_freestyle">Western / Freestyle</option>
+                  <option value="hip_hop">Hip-Hop / Urban</option>
+                  <option value="contemporary">Contemporary / Pop</option>
+                  <option value="western_freestyle">Freestyle / Commercial</option>
                   <option value="ballet">Ballet</option>
-                  <option value="hip_hop">Hip Hop</option>
+                  <option value="indian_classical">Indian Classical</option>
                 </select>
               </div>
             </div>
@@ -750,8 +786,51 @@ export function PracticeStudioView({
             </div>
 
             <div>
+              <label htmlFor="inp-song" className="block text-xs font-medium text-[#141619] mb-1">
+                Song Name (links Routine Memory)
+              </label>
+              <input
+                id="inp-song"
+                list="known-songs-list"
+                type="text"
+                value={songName}
+                onChange={(e) => setSongName(e.target.value)}
+                placeholder={selectedRef?.dancer_name || "e.g. Levitating — Chorus 30s"}
+                className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619] placeholder:text-[#686D76] focus:border-[#B85038] focus:outline-none"
+              />
+              <datalist id="known-songs-list">
+                {knownSongs.map((s) => (
+                  <option key={s} value={s} />
+                ))}
+              </datalist>
+              {effectiveSongName && (
+                <p className="mt-1.5 text-[11px] font-mono text-[#2D6A68]">
+                  {nextTakeNumber >= 2
+                    ? `Matched existing routine · This will be Take #${nextTakeNumber}`
+                    : `New routine · Starting at Take #1`}
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor="sel-render-mode" className="block text-xs font-medium text-[#141619] mb-1">
+                Comparison Output
+              </label>
+              <select
+                id="sel-render-mode"
+                value={renderMode}
+                onChange={(e) => setRenderMode(e.target.value as RenderMode)}
+                className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619]"
+              >
+                <option value="both">Both (Side-by-Side + Overlap Ghost)</option>
+                <option value="side_by_side">Side-by-Side Only</option>
+                <option value="overlap">Overlap Ghost Only</option>
+              </select>
+            </div>
+
+            <div>
               <label htmlFor="sel-render" className="block text-xs font-medium text-[#141619] mb-1">
-                Video Overlay Mode
+                Checkpoint Overlay
               </label>
               <select
                 id="sel-render"
@@ -759,9 +838,9 @@ export function PracticeStudioView({
                 onChange={(e) => setRenderProfile(e.target.value as RenderProfile)}
                 className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619]"
               >
-                <option value="detailed_analysis">Detailed Analysis (Skeleton + HUD)</option>
-                <option value="overlay">Skeleton Overlay Only</option>
-                <option value="side_by_side">Clean Side-by-Side</option>
+                <option value="detailed_analysis">4-Color Checkpoints + HUD</option>
+                <option value="overlay">4-Color Checkpoints Only</option>
+                <option value="side_by_side">Clean Video</option>
               </select>
             </div>
 

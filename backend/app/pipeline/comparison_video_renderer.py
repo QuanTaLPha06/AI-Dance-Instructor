@@ -55,6 +55,7 @@ logger = logging.getLogger("aidance.comparison_video_renderer")
 
 class RenderProfile(str, Enum):
     SIDE_BY_SIDE = "side_by_side"
+    OVERLAP = "overlap"
     OVERLAY = "overlay"
     DETAILED_ANALYSIS = "detailed_analysis"
 
@@ -64,6 +65,26 @@ class AudioMode(str, Enum):
     INSTRUCTOR = "instructor"
     STUDENT = "student"
     AUTO = "auto"
+
+
+CHECKPOINT_4_META: Tuple[Tuple[str, float, str, Tuple[int, int, int], str], ...] = (
+    ("Green", 8.0, "#22C55E", (94, 197, 34), "<8°"),
+    ("Yellow", 15.0, "#EAB308", (8, 179, 234), "8-15°"),
+    ("Orange", 25.0, "#F97316", (22, 115, 249), "15-25°"),
+    ("Red", float("inf"), "#EF4444", (68, 68, 239), ">25°"),
+)
+
+
+def classify_checkpoint_4(deviation_deg: float) -> Tuple[str, str, Tuple[int, int, int]]:
+    """Strict 4-color checkpoint tier: Green (<8°), Yellow (8–15°), Orange (15–25°), Red (>25°)."""
+    d = abs(float(deviation_deg))
+    if d < 8.0:
+        return "green", "#22C55E", (94, 197, 34)
+    if d < 15.0:
+        return "yellow", "#EAB308", (8, 179, 234)
+    if d < 25.0:
+        return "orange", "#F97316", (22, 115, 249)
+    return "red", "#EF4444", (68, 68, 239)
 
 
 class VideoRenderingError(RuntimeError):
@@ -77,6 +98,10 @@ class RenderingCancelledError(RuntimeError):
 class RenderConfig(BaseModel):
     profile: RenderProfile = RenderProfile.DETAILED_ANALYSIS
     audio_mode: AudioMode = AudioMode.AUTO
+    render_mode: str = "side_by_side"  # "side_by_side" | "overlap" | "both"
+    overlap_alpha: float = Field(0.42, ge=0.2, le=0.8)
+    total_beats: int = Field(32, ge=1, le=256)
+    song_name: Optional[str] = None
     panel_width: int = 480
     panel_height: int = 360
     output_fps: float = 15.0
@@ -96,7 +121,9 @@ class AlignedCorrectionTimestamp(BaseModel):
 class RenderResult(BaseModel):
     status: str = "RENDER_COMPLETE"
     output_path: str
+    overlap_output_path: Optional[str] = None
     profile: RenderProfile
+    render_mode: str = "side_by_side"
     audio_source_used: str
     rendered_frames: int
     duration_sec: float
@@ -333,14 +360,15 @@ class ComparisonVideoRenderer:
                 continue
 
             if is_reference:
-                color_bgr = (129, 185, 16)  # Green for reference
+                color_bgr = (94, 197, 34)  # Green for reference
                 label = ""
             elif assessments and j_name in assessments:
                 a = assessments[j_name]
-                color_bgr = a.color_bgr
-                label = f"{a.severity_label[:4]}"
+                # Use standardized 4-color checkpoint tier (Green <8°, Yellow 8-15°, Orange 15-25°, Red >25°)
+                tier, _, color_bgr = classify_checkpoint_4(a.effective_deviation_deg)
+                label = f"{tier.upper()[:3]}"
             else:
-                color_bgr = (129, 185, 16)
+                color_bgr = (94, 197, 34)
                 label = ""
 
             cv2.circle(canvas, pt, 8, (255, 255, 255), 1, cv2.LINE_AA)
@@ -356,6 +384,26 @@ class ComparisonVideoRenderer:
 
         return canvas
 
+    @staticmethod
+    def _blend_overlap_panel(
+        ref_frame_bgr: np.ndarray,
+        stu_frame_bgr: np.ndarray,
+        alpha: float = 0.42,
+    ) -> np.ndarray:
+        """Alpha-blends choreographer silhouette softly over the student frame for Overlap mode."""
+        a = float(np.clip(alpha, 0.2, 0.8))
+        ref_resized = (
+            cv2.resize(ref_frame_bgr, (stu_frame_bgr.shape[1], stu_frame_bgr.shape[0]))
+            if ref_frame_bgr.shape[:2] != stu_frame_bgr.shape[:2]
+            else ref_frame_bgr
+        )
+        # Soft tint on choreographer ghost so separation is obvious even on similar studio walls
+        ghost = ref_resized.astype(np.float32)
+        ghost[:, :, 1] = np.clip(ghost[:, :, 1] * 1.12, 0, 255)
+        ghost[:, :, 2] = np.clip(ghost[:, :, 2] * 0.92, 0, 255)
+        blended = cv2.addWeighted(stu_frame_bgr.astype(np.float32), 1.0 - a, ghost, a, 0.0)
+        return np.clip(blended, 0, 255).astype(np.uint8)
+
     def _compose_hud_frame(
         self,
         ref_panel: np.ndarray,
@@ -368,16 +416,17 @@ class ComparisonVideoRenderer:
         progress_ratio: float,
     ) -> np.ndarray:
         """
-        Composes the synchronized dual panels with Pillow top/bottom HUD banners,
-        movement timeline, active timestamped corrections, and 5-level legend.
+        Composes either Side-by-Side dual panels or single Overlap panel with Pillow
+        top/bottom HUD banners, beat counter, 4-color checkpoint legend, timeline, and active cues.
         """
         pw, ph = config.panel_width, config.panel_height
-        total_w = pw * 2
+        is_overlap = config.profile == RenderProfile.OVERLAP
+        total_w = pw if is_overlap else pw * 2
 
         top_h = 56
         if config.profile == RenderProfile.DETAILED_ANALYSIS:
             bot_h = 112
-        elif config.profile == RenderProfile.OVERLAY:
+        elif config.profile in (RenderProfile.OVERLAY, RenderProfile.OVERLAP):
             bot_h = 58
         else:
             bot_h = 48
@@ -386,45 +435,54 @@ class ComparisonVideoRenderer:
         if total_h % 2 != 0:
             total_h += 1
 
-        composite = Image.new("RGB", (total_w, total_h), (12, 15, 24))
+        composite = Image.new("RGB", (total_w, total_h), (14, 16, 19))
         draw = ImageDraw.Draw(composite)
 
         # Top Summary Banner
-        draw.rectangle([0, 0, total_w, top_h], fill=(18, 22, 34))
-        draw.line([0, top_h - 1, total_w, top_h - 1], fill=(212, 175, 55), width=2)
+        draw.rectangle([0, 0, total_w, top_h], fill=(20, 22, 26))
+        draw.line([0, top_h - 1, total_w, top_h - 1], fill=(184, 80, 56), width=2)
 
         perf = comparison_report.overall_performance
-        header_left = (
-            f"INSTRUCTOR (REF {ref_t:05.2f}s)  |  Genre: {perf.genre_applied}"
-        )
-        header_right = (
-            f"STUDENT ({stu_t:05.2f}s)  |  Accuracy: {perf.movement_accuracy_score:.1f}%  |  "
-            f"Confidence: {perf.alignment_confidence_score:.1f}%  |  Tempo: {perf.tempo_ratio:.2f}x"
-        )
-        draw.text((14, 10), header_left, fill=(245, 208, 100), font=self._font_sm)
-        draw.text((pw + 14, 10), header_right, fill=(130, 235, 180), font=self._font_sm)
+        total_beats = max(1, int(config.total_beats or 32))
+        cur_beat = int(np.clip(progress_ratio, 0.0, 0.9999) * total_beats) + 1
+        title_tag = (config.song_name or perf.genre_applied).strip()
 
-        # Sub-header: 5-level severity legend (for OVERLAY and DETAILED_ANALYSIS)
-        if config.profile in (RenderProfile.OVERLAY, RenderProfile.DETAILED_ANALYSIS):
-            lx = 14
-            for lvl in [
-                SeverityLevel.EXCELLENT,
-                SeverityLevel.MINOR,
-                SeverityLevel.MODERATE,
-                SeverityLevel.SEVERE,
-                SeverityLevel.CRITICAL,
-            ]:
-                meta = SEVERITY_METADATA[lvl]
-                draw.ellipse([lx, 33, lx + 9, 42], fill=meta["color_hex"])
-                draw.text((lx + 13, 32), f"L{int(lvl)} {meta['label']}", fill=(215, 220, 230), font=self._font_sm)
-                lx += 115
+        if is_overlap:
+            header_txt = (
+                f"{title_tag}  |  OVERLAP ({int(config.overlap_alpha * 100)}% Ghost)  |  "
+                f"Beat {cur_beat}/{total_beats}  |  Acc {perf.movement_accuracy_score:.0f}%"
+            )
+            draw.text((12, 10), header_txt, fill=(247, 246, 243), font=self._font_sm)
+        else:
+            header_left = (
+                f"CHOREOGRAPHER ({ref_t:05.2f}s)  |  {title_tag}  |  Beat {cur_beat}/{total_beats}"
+            )
+            header_right = (
+                f"YOUR TAKE ({stu_t:05.2f}s)  |  Accuracy: {perf.movement_accuracy_score:.1f}%  |  "
+                f"Tempo: {perf.tempo_ratio:.2f}x"
+            )
+            draw.text((14, 10), header_left, fill=(247, 246, 243), font=self._font_sm)
+            draw.text((pw + 14, 10), header_right, fill=(130, 235, 180), font=self._font_sm)
+
+        # Sub-header: strict 4-color checkpoint legend
+        if config.profile in (RenderProfile.OVERLAY, RenderProfile.OVERLAP, RenderProfile.DETAILED_ANALYSIS):
+            lx = 12
+            step_x = 108 if is_overlap else 130
+            for label, _thresh, hex_col, _bgr, range_txt in CHECKPOINT_4_META:
+                draw.ellipse([lx, 33, lx + 9, 42], fill=hex_col)
+                draw.text((lx + 13, 32), f"{label} {range_txt}", fill=(215, 220, 230), font=self._font_sm)
+                lx += step_x
 
         # Paste OpenCV BGR panels converted to RGB
-        ref_rgb = Image.fromarray(cv2.cvtColor(ref_panel, cv2.COLOR_BGR2RGB))
-        stu_rgb = Image.fromarray(cv2.cvtColor(stu_panel, cv2.COLOR_BGR2RGB))
-        composite.paste(ref_rgb, (0, top_h))
-        composite.paste(stu_rgb, (pw, top_h))
-        draw.line([pw, top_h, pw, top_h + ph], fill=(212, 175, 55), width=2)
+        if is_overlap:
+            ov_rgb = Image.fromarray(cv2.cvtColor(stu_panel, cv2.COLOR_BGR2RGB))
+            composite.paste(ov_rgb, (0, top_h))
+        else:
+            ref_rgb = Image.fromarray(cv2.cvtColor(ref_panel, cv2.COLOR_BGR2RGB))
+            stu_rgb = Image.fromarray(cv2.cvtColor(stu_panel, cv2.COLOR_BGR2RGB))
+            composite.paste(ref_rgb, (0, top_h))
+            composite.paste(stu_rgb, (pw, top_h))
+            draw.line([pw, top_h, pw, top_h + ph], fill=(184, 80, 56), width=2)
 
         # Bottom HUD: Movement Timeline + Timestamped Corrections
         bot_y = top_h + ph
@@ -539,9 +597,14 @@ class ComparisonVideoRenderer:
             raise VideoRenderingError("Empty temporal alignment schedule; cannot render comparison video.")
 
         pw, ph = cfg.panel_width, cfg.panel_height
-        total_w = pw * 2
+        is_overlap = cfg.profile == RenderProfile.OVERLAP
+        total_w = pw if is_overlap else pw * 2
         top_h = 56
-        bot_h = 112 if cfg.profile == RenderProfile.DETAILED_ANALYSIS else (58 if cfg.profile == RenderProfile.OVERLAY else 48)
+        bot_h = (
+            112
+            if cfg.profile == RenderProfile.DETAILED_ANALYSIS
+            else (58 if cfg.profile in (RenderProfile.OVERLAY, RenderProfile.OVERLAP) else 48)
+        )
         total_h = top_h + ph + bot_h
         if total_h % 2 != 0:
             total_h += 1
@@ -552,7 +615,11 @@ class ComparisonVideoRenderer:
         ref_conf = ref_arrays["landmark_confidence"]
 
         sev_classifier = SeverityClassifier(genre=comparison_report.overall_performance.genre_applied)
-        show_skeleton = cfg.profile in (RenderProfile.OVERLAY, RenderProfile.DETAILED_ANALYSIS)
+        show_skeleton = cfg.profile in (
+            RenderProfile.OVERLAY,
+            RenderProfile.OVERLAP,
+            RenderProfile.DETAILED_ANALYSIS,
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_video_only = Path(tmpdir) / "composed_no_audio.mp4"
@@ -622,27 +689,44 @@ class ComparisonVideoRenderer:
                                         dt_sec=dt,
                                     )
 
-                            ref_panel = self._draw_skeleton_and_joints(
-                                raw_ref,
-                                ref_lms_2d[r_idx],
-                                ref_scaled_size[0],
-                                ref_scaled_size[1],
-                                bool(ref_valid[r_idx]),
-                                joint_angles=ref_angles[r_idx],
-                                is_reference=True,
-                                show_angles=True,
-                            )
-                            stu_panel = self._draw_skeleton_and_joints(
-                                raw_stu,
-                                stu_landmarks_2d[s_idx],
-                                stu_scaled_size[0],
-                                stu_scaled_size[1],
-                                bool(stu_valid_mask[s_idx]),
-                                joint_angles=stu_joint_angles[s_idx],
-                                assessments=assessments,
-                                is_reference=False,
-                                show_angles=True,
-                            )
+                            if is_overlap:
+                                blended = self._blend_overlap_panel(
+                                    raw_ref, raw_stu, alpha=cfg.overlap_alpha
+                                )
+                                ref_panel = raw_ref
+                                stu_panel = self._draw_skeleton_and_joints(
+                                    blended,
+                                    stu_landmarks_2d[s_idx],
+                                    stu_scaled_size[0],
+                                    stu_scaled_size[1],
+                                    bool(stu_valid_mask[s_idx]),
+                                    joint_angles=stu_joint_angles[s_idx],
+                                    assessments=assessments,
+                                    is_reference=False,
+                                    show_angles=True,
+                                )
+                            else:
+                                ref_panel = self._draw_skeleton_and_joints(
+                                    raw_ref,
+                                    ref_lms_2d[r_idx],
+                                    ref_scaled_size[0],
+                                    ref_scaled_size[1],
+                                    bool(ref_valid[r_idx]),
+                                    joint_angles=ref_angles[r_idx],
+                                    is_reference=True,
+                                    show_angles=True,
+                                )
+                                stu_panel = self._draw_skeleton_and_joints(
+                                    raw_stu,
+                                    stu_landmarks_2d[s_idx],
+                                    stu_scaled_size[0],
+                                    stu_scaled_size[1],
+                                    bool(stu_valid_mask[s_idx]),
+                                    joint_angles=stu_joint_angles[s_idx],
+                                    assessments=assessments,
+                                    is_reference=False,
+                                    show_angles=True,
+                                )
                         else:
                             ref_panel = raw_ref
                             stu_panel = raw_stu
@@ -795,6 +879,7 @@ class ComparisonVideoRenderer:
         return RenderResult(
             output_path=str(final_out),
             profile=cfg.profile,
+            render_mode=cfg.render_mode,
             audio_source_used=audio_used,
             rendered_frames=rendered_count,
             duration_sec=probe_meta.duration_sec,

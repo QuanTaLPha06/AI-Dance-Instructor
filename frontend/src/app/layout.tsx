@@ -15,9 +15,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "AiDance Studio — Biomechanical Dance Coaching",
+  title: "AiDance Studio — Universal 30s Choreography Coach",
   description:
-    "Precision reference-vs-student dance comparison, DTW temporal alignment, joint kinematics, and synchronized coaching review.",
+    "Upload any choreographer clip and your own take. Get Side-by-Side and Overlap videos with 4-color checkpoints, Qwen AI pose corrections, and song-by-song progress memory.",
 };
 
 export default function RootLayout({

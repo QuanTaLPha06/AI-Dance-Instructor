@@ -112,38 +112,50 @@ export function ReferenceLibraryView({
           {filtered.map((ref) => {
             const wave = hasDemoExtras(ref) ? ref.waveform : DEFAULT_WAVE;
             const focusJoints = hasDemoExtras(ref) ? ref.focus_joints : ["Elbows", "Knees", "Torso"];
+            const thumbUrl = hasDemoExtras(ref) ? ref.thumbnail_url : null;
             return (
               <article
                 key={ref.profile_id}
                 className="studio-card studio-card-interactive overflow-hidden flex flex-col"
               >
-                {/* 16:9 Editorial Dark Waveform Thumbnail */}
-                <div className="aspect-[16/9] bg-[#0E1013] p-4 flex flex-col justify-between relative">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#171A1F] border border-[#262A31] text-[#5EEAD4] text-[10px] font-mono uppercase tracking-wider">
+                {/* 16:9 Editorial Studio Thumbnail */}
+                <div className="aspect-[16/9] bg-[#0E1013] p-4 flex flex-col justify-between relative overflow-hidden">
+                  {thumbUrl && (
+                    <img
+                      src={thumbUrl}
+                      alt={ref.dancer_name}
+                      className="absolute inset-0 w-full h-full object-cover object-center opacity-75"
+                    />
+                  )}
+                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0E1013]/90 via-[#0E1013]/25 to-[#0E1013]/65" />
+
+                  <div className="relative z-10 flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#0E1013]/85 border border-white/15 text-[#86EFAC] text-[10px] font-mono uppercase tracking-wider">
                       {ref.genre.replaceAll("_", " ")}
                     </span>
-                    <span className="font-mono text-[11px] tabular-nums text-white bg-[#171A1F]/90 border border-[#262A31] px-2 py-0.5 rounded">
+                    <span className="font-mono text-[11px] tabular-nums text-white bg-[#0E1013]/85 border border-white/15 px-2 py-0.5 rounded">
                       {ref.tempo_bpm ? `${Math.round(ref.tempo_bpm)} BPM` : `${ref.duration_sec.toFixed(1)}s`}
                     </span>
                   </div>
 
-                  {/* Beat / motion-energy waveform bars */}
-                  <div className="flex items-end gap-[3px] h-16 my-auto" aria-hidden="true">
-                    {wave.map((v, i) => (
-                      <span
-                        key={i}
-                        className="flex-1 rounded-t-[2px]"
-                        style={{
-                          height: `${Math.max(12, v)}%`,
-                          backgroundColor: v > 80 ? "#B85038" : "rgba(45,155,152,0.75)",
-                        }}
-                      />
-                    ))}
-                  </div>
+                  {/* Subtle beat / motion-energy strip when no photo */}
+                  {!thumbUrl && (
+                    <div className="relative z-10 flex items-end gap-[3px] h-16 my-auto" aria-hidden="true">
+                      {wave.map((v, i) => (
+                        <span
+                          key={i}
+                          className="flex-1 rounded-t-[2px]"
+                          style={{
+                            height: `${Math.max(12, v)}%`,
+                            backgroundColor: v > 80 ? "#B85038" : "rgba(45,155,152,0.75)",
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
 
-                  <div className="flex items-center justify-between text-[10px] font-mono text-[#9CA3AF]">
-                    <span>{ref.segments_count} DTW phrases</span>
+                  <div className="relative z-10 flex items-center justify-between text-[10px] font-mono text-[#E5E7EB]">
+                    <span>{ref.segments_count} beat phrases</span>
                     <span className="tabular-nums">{ref.duration_sec.toFixed(1)}s</span>
                   </div>
                 </div>

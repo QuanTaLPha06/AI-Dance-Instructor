@@ -702,10 +702,11 @@ class OpenRouterCoachClient:
         items_payload: List[Dict[str, Any]],
         feedback: "DanceFeedbackReport",
         comparison: "ComparisonReport",
+        previous_take_summary: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Consolidates all correction phrasing AND the holistic session summary into
-        1 structured JSON LLM call per job (replaces 9x sequential calls — fixes P1-19).
+        Consolidates all correction phrasing, the holistic session summary, AND
+        take-over-take memory progress into 1 structured JSON LLM call per job.
         Every returned string is individually validated with numeric-fidelity guards;
         any invalid item falls back cleanly to its deterministic cue.
         """
@@ -726,36 +727,46 @@ class OpenRouterCoachClient:
                 "dev_deg": p["angular_deviation"],
                 "severity": p["severity"],
                 "time_s": p["timestamp"],
+                "beat": p.get("beat_number"),
                 "cue": p["deterministic_cue"],
             }
             for p in items_payload
         ]
         system_prompt = (
-            "You are an expert dance coach. Respond ONLY with a valid JSON object matching:\n"
-            '{"corrections": {"0": "..."}, "summary": "..."}\n'
+            "You are an expert choreography coach. Respond ONLY with a valid JSON object matching:\n"
+            '{"corrections": {"0": "..."}, "summary": "...", "resolved_from_last_take": [], "persistent_focus_areas": []}\n'
             "Rules: (1) Keep every number exact (do not invent percentages or angles). "
             "(2) Refer only to each item's joint_name in its correction sentence (<=32 words). "
-            "(3) Summary must be 2-3 concise sentences grounded solely in provided metrics."
+            "(3) Summary must be 2-3 concise sentences grounded solely in provided metrics. "
+            "(4) If previous_take is provided, populate resolved_from_last_take (prior errors now improved) "
+            "and persistent_focus_areas (recurring errors with escalated drill cues). Otherwise return empty lists."
         )
-        user_prompt = json.dumps(
-            {
-                "genre": feedback.genre,
-                "overall_score": round(op.overall_score, 1),
-                "movement_accuracy_score": round(op.movement_accuracy_score, 1),
-                "alignment_confidence_score": round(op.alignment_confidence_score, 1),
-                "rhythm_score": round(ra.rhythm_score, 1),
-                "torso_facing_error_deg": round(bo.mean_torso_facing_error_deg, 1),
-                "torso_lean_error_deg": round(bo.mean_torso_lean_error_deg, 1),
-                "items": compact_items,
+        prompt_obj: Dict[str, Any] = {
+            "song_name": feedback.song_name,
+            "take_number": feedback.take_number,
+            "genre": feedback.genre,
+            "overall_score": round(op.overall_score, 1),
+            "movement_accuracy_score": round(op.movement_accuracy_score, 1),
+            "alignment_confidence_score": round(op.alignment_confidence_score, 1),
+            "rhythm_score": round(ra.rhythm_score, 1),
+            "torso_facing_error_deg": round(bo.mean_torso_facing_error_deg, 1),
+            "torso_lean_error_deg": round(bo.mean_torso_lean_error_deg, 1),
+            "items": compact_items,
+        }
+        if previous_take_summary:
+            prompt_obj["previous_take"] = {
+                "take_number": previous_take_summary.get("take_number"),
+                "overall_score": previous_take_summary.get("overall_score"),
+                "top_corrections": (previous_take_summary.get("top_corrections") or [])[:3],
             }
-        )
+        user_prompt = json.dumps(prompt_obj)
         try:
             _, _, raw_content, _ = self._chat_completion(
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                max_tokens=700,
+                max_tokens=850,
                 temperature=0.2,
             )
             cleaned = raw_content.strip()
@@ -784,8 +795,22 @@ class OpenRouterCoachClient:
                 if ok_s:
                     valid_summary = raw_sum.strip()
 
+            def _clean_memory_list(raw_list: Any) -> List[str]:
+                if not isinstance(raw_list, list):
+                    return []
+                out: List[str] = []
+                for entry in raw_list[:4]:
+                    if isinstance(entry, str) and 8 <= len(entry.strip()) <= 260:
+                        out.append(entry.strip())
+                return out
+
             self.last_error = None
-            return {"corrections": valid_corrections, "summary": valid_summary}
+            return {
+                "corrections": valid_corrections,
+                "summary": valid_summary,
+                "resolved_from_last_take": _clean_memory_list(parsed.get("resolved_from_last_take")),
+                "persistent_focus_areas": _clean_memory_list(parsed.get("persistent_focus_areas")),
+            }
         except Exception as exc:
             self.last_error = f"batch_error:{redact_sensitive(str(exc))}"
             logger.warning("openrouter_batch_fallback", extra={"reason": self.last_error})

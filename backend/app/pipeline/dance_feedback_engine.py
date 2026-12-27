@@ -34,7 +34,110 @@ logger = logging.getLogger("aidance.dance_feedback_engine")
 # Optional LLM phrasing callback: receives a validated structured payload dict and returns a coaching string.
 LLMPhrasingFn = Callable[[Dict[str, Any]], str]
 LLMSummaryFn = Callable[["DanceFeedbackReport", ComparisonReport], Optional[str]]
-LLMBatchFn = Callable[[List[Dict[str, Any]], "DanceFeedbackReport", ComparisonReport], Optional[Dict[str, Any]]]
+LLMBatchFn = Callable[..., Optional[Dict[str, Any]]]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4-Color Universal Checkpoint Tier Classifier
+# Green (<8°) · Yellow (8–15°) · Orange (15–25°) · Red (>25°)
+# ─────────────────────────────────────────────────────────────────────────────
+
+CHECKPOINT_TIERS_4 = (
+    ("green", "#22C55E", (94, 197, 34), "Locked in"),
+    ("yellow", "#EAB308", (8, 179, 234), "Minor drift"),
+    ("orange", "#F97316", (22, 115, 249), "Moderate off-form"),
+    ("red", "#EF4444", (68, 68, 239), "Major error"),
+)
+
+
+def classify_checkpoint_tier_4(deviation_deg: float) -> Tuple[str, str]:
+    """Maps angular deviation in degrees to the canonical 4-color checkpoint tier and hex."""
+    d = abs(float(deviation_deg))
+    if d < 8.0:
+        return "green", "#22C55E"
+    if d < 15.0:
+        return "yellow", "#EAB308"
+    if d < 25.0:
+        return "orange", "#F97316"
+    return "red", "#EF4444"
+
+
+def estimate_beat_number(timestamp_sec: float, duration_sec: float, total_beats: int = 32) -> int:
+    """Estimates the 1-indexed musical beat number for a frame timestamp within a routine."""
+    dur = max(float(duration_sec or 30.0), 0.1)
+    ratio = max(0.0, min(0.9999, float(timestamp_sec) / dur))
+    return int(ratio * max(1, int(total_beats))) + 1
+
+
+def compute_take_memory_diff(
+    current_joint_deviations: Dict[str, float],
+    current_corrections: List["FeedbackCorrectionItem"],
+    previous_take_summary: Optional[Dict[str, Any]],
+) -> Tuple[List[str], List[str]]:
+    """
+    Deterministic take-over-take diffing between the current take and the most recent
+    prior take of the same song/routine. Returns (resolved_from_last_take, persistent_focus_areas).
+    """
+    if not previous_take_summary:
+        return [], []
+
+    prior_items = previous_take_summary.get("top_corrections") or []
+    prior_by_joint: Dict[str, Dict[str, Any]] = {}
+    for p in prior_items:
+        j = str(p.get("joint_name") or "").strip().lower()
+        if not j:
+            continue
+        prev_dev = float(p.get("angular_deviation") or 0.0)
+        if j not in prior_by_joint or prev_dev > float(prior_by_joint[j].get("angular_deviation") or 0.0):
+            prior_by_joint[j] = p
+
+    current_worst_by_joint: Dict[str, "FeedbackCorrectionItem"] = {}
+    for c in current_corrections:
+        j = c.joint_name.strip().lower()
+        if j not in current_worst_by_joint or c.angular_deviation > current_worst_by_joint[j].angular_deviation:
+            current_worst_by_joint[j] = c
+
+    prev_take_num = int(previous_take_summary.get("take_number") or 1)
+    resolved: List[str] = []
+    persistent: List[str] = []
+
+    for j, p_info in prior_by_joint.items():
+        prior_dev = float(p_info.get("angular_deviation") or 0.0)
+        if prior_dev < 15.0:
+            # Only track prior Orange/Red issues across takes
+            continue
+        beat_lbl = f" at Beat {p_info['beat_number']}" if p_info.get("beat_number") else ""
+        human_j = j.replace("_", " ").title()
+
+        if j in current_worst_by_joint:
+            cur_dev = float(current_worst_by_joint[j].angular_deviation)
+            cur_tier, _ = classify_checkpoint_tier_4(cur_dev)
+            if cur_dev < 15.0 or (prior_dev - cur_dev) >= 8.0:
+                resolved.append(
+                    f"{human_j}{beat_lbl} improved from {prior_dev:.1f}° to {cur_dev:.1f}° ({cur_tier.title()}) vs Take #{prev_take_num}."
+                )
+            else:
+                persistent.append(
+                    f"{human_j}{beat_lbl} still needs work ({prior_dev:.1f}° → {cur_dev:.1f}°, {cur_tier.title()}). Slow to 0.5x tempo and hold the target shape."
+                )
+        elif j in current_joint_deviations:
+            cur_dev = float(current_joint_deviations[j])
+            cur_tier, _ = classify_checkpoint_tier_4(cur_dev)
+            if cur_dev < 15.0:
+                resolved.append(
+                    f"{human_j}{beat_lbl} fixed from {prior_dev:.1f}° to {cur_dev:.1f}° ({cur_tier.title()}) vs Take #{prev_take_num}."
+                )
+            else:
+                persistent.append(
+                    f"{human_j}{beat_lbl} remains elevated ({cur_dev:.1f}°, {cur_tier.title()}). Repeat isolated mirror reps before full speed."
+                )
+        else:
+            # Joint had no flagged correction event in this take -> improved into Green/Yellow
+            resolved.append(
+                f"{human_j}{beat_lbl} cleared from {prior_dev:.1f}° (no major error flagged this take vs Take #{prev_take_num})."
+            )
+
+    return resolved[:4], persistent[:4]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -54,6 +157,13 @@ class FeedbackCorrectionItem(BaseModel):
     timestamp: float
     reference_timestamp: float
     aligned_video_timestamp_s: Optional[float] = None
+    beat_number: Optional[int] = None
+    checkpoint_tier: Optional[str] = None
+    checkpoint_color_hex: Optional[str] = None
+    qwen_preview_status: Optional[str] = None
+    qwen_original_url: Optional[str] = None
+    qwen_preview_url: Optional[str] = None
+    qwen_verified_delta_deg: Optional[float] = None
     correction_target: str
     suggested_correction: str
     practice_recommendation: str
@@ -79,15 +189,21 @@ class PracticeRecommendation(BaseModel):
 
 
 class DanceFeedbackReport(BaseModel):
-    report_version: str = "2.0.0"
+    report_version: str = "2.1.0"
     genre: str
     reference_profile_id: str
+    song_name: Optional[str] = None
+    routine_key: Optional[str] = None
+    take_number: int = 1
+    previous_job_id: Optional[str] = None
     overall_score: float
     movement_accuracy_score: float
     alignment_confidence_score: float
     immediate_corrections: List[FeedbackCorrectionItem] = Field(default_factory=list)
     movement_specific_corrections: List[MovementSpecificFeedback] = Field(default_factory=list)
     practice_recommendations: List[PracticeRecommendation] = Field(default_factory=list)
+    resolved_from_last_take: List[str] = Field(default_factory=list)
+    persistent_focus_areas: List[str] = Field(default_factory=list)
     used_llm_phrasing: bool = False
     coach_summary: Optional[str] = None
     llm_model_used: Optional[str] = None
@@ -285,6 +401,8 @@ class DanceFeedbackEngine:
         genre_name: str,
         tolerance_deg: float,
         rule_table: Dict[str, _JointRule],
+        reference_duration_sec: float = 30.0,
+        total_beats: int = 32,
     ) -> FeedbackCorrectionItem:
         movement_name = self._derive_movement_name(seg, genre_name)
         rule = rule_table.get(event.joint_name, GENERIC_JOINT_RULES["spine_torso"])
@@ -295,6 +413,8 @@ class DanceFeedbackEngine:
             measured=event.measured_deg,
             target=event.target_deg,
         )
+        cp_tier, cp_hex = classify_checkpoint_tier_4(event.deviation_deg)
+        beat_num = estimate_beat_number(event.reference_timestamp_sec, reference_duration_sec, total_beats=total_beats)
 
         return FeedbackCorrectionItem(
             movement_name=movement_name,
@@ -308,6 +428,9 @@ class DanceFeedbackEngine:
             confidence=event.confidence,
             timestamp=event.student_timestamp_sec,
             reference_timestamp=event.reference_timestamp_sec,
+            beat_number=beat_num,
+            checkpoint_tier=cp_tier,
+            checkpoint_color_hex=cp_hex,
             correction_target=f"{event.target_deg:.1f}° (±{tolerance_deg:.1f}°)",
             suggested_correction=deterministic_cue,
             practice_recommendation=f"{rule.drill_title}: {rule.drill_instructions}",
@@ -361,15 +484,24 @@ class DanceFeedbackEngine:
         self,
         report: ComparisonReport,
         max_immediate_corrections: int = 8,
+        song_name: Optional[str] = None,
+        routine_key: Optional[str] = None,
+        take_number: int = 1,
+        previous_job_id: Optional[str] = None,
+        previous_take_summary: Optional[Dict[str, Any]] = None,
+        total_beats: int = 32,
     ) -> DanceFeedbackReport:
         """
         Generates deterministic, explainable feedback from a Stage 2 ComparisonReport.
         LLM phrasing is bounded strictly to top-K immediate corrections (<= max_immediate_corrections)
         with per-(joint_name, direction, severity) caching and a per-job circuit breaker.
+        When `previous_take_summary` is provided, emits take-over-take memory diffs
+        (`resolved_from_last_take` and `persistent_focus_areas`).
         """
         genre_name = report.overall_performance.genre_applied
         profile = self._resolve_genre_profile(genre_name)
         rule_table = self._select_rule_table(genre_name)
+        ref_dur = float(report.overall_performance.reference_duration_sec or 30.0)
 
         seg_map: Dict[int, MovementSegmentScore] = {
             s.segment_id: s for s in report.movement_specific_scores
@@ -388,6 +520,8 @@ class DanceFeedbackEngine:
                 genre_name=genre_name,
                 tolerance_deg=profile.joint_tolerance_degrees,
                 rule_table=rule_table,
+                reference_duration_sec=ref_dur,
+                total_beats=total_beats,
             )
             valid_event_items.append((ev, item))
 
@@ -399,6 +533,17 @@ class DanceFeedbackEngine:
             key=lambda x: (x.severity_level, x.angular_deviation, x.confidence),
             reverse=True,
         )[:max_immediate_corrections]
+
+        # 2A. Deterministic Routine Memory diff against previous take (works offline / without LLM)
+        cur_joint_devs = {
+            j.joint_name.strip().lower(): float(j.mean_deviation_deg)
+            for j in report.joint_angle_deviations
+        }
+        resolved_from_last, persistent_focus = compute_take_memory_diff(
+            current_joint_deviations=cur_joint_devs,
+            current_corrections=all_items,
+            previous_take_summary=previous_take_summary,
+        )
 
         # 2B. Prefer single batched LLM call (1 HTTP call/job instead of 9 sequential calls — fixes P1-19)
         used_llm_any = False
@@ -421,6 +566,7 @@ class DanceFeedbackEngine:
                     "confidence": item.confidence,
                     "timestamp": item.timestamp,
                     "reference_timestamp": item.reference_timestamp,
+                    "beat_number": item.beat_number,
                     "genre": genre_name,
                     "deterministic_cue": item.suggested_correction,
                 }
@@ -430,15 +576,29 @@ class DanceFeedbackEngine:
             prelim_report = DanceFeedbackReport(
                 genre=genre_name,
                 reference_profile_id=report.overall_performance.reference_profile_id,
+                song_name=song_name,
+                routine_key=routine_key,
+                take_number=take_number,
+                previous_job_id=previous_job_id,
                 overall_score=report.overall_performance.overall_score,
                 movement_accuracy_score=report.overall_performance.movement_accuracy_score,
                 alignment_confidence_score=report.overall_performance.alignment_confidence_score,
                 immediate_corrections=immediate,
                 movement_specific_corrections=[],
                 practice_recommendations=[],
+                resolved_from_last_take=resolved_from_last,
+                persistent_focus_areas=persistent_focus,
             )
             try:
-                batch_res = self.llm_batch_fn(batch_payloads, prelim_report, report)
+                try:
+                    batch_res = self.llm_batch_fn(
+                        batch_payloads,
+                        prelim_report,
+                        report,
+                        previous_take_summary=previous_take_summary,
+                    )
+                except TypeError:
+                    batch_res = self.llm_batch_fn(batch_payloads, prelim_report, report)
                 if isinstance(batch_res, dict):
                     batch_used = True
                     phrased_map = batch_res.get("corrections") or {}
@@ -450,6 +610,12 @@ class DanceFeedbackEngine:
                     raw_summary = batch_res.get("summary")
                     if isinstance(raw_summary, str) and raw_summary.strip():
                         batch_summary_text = raw_summary.strip()
+                    llm_resolved = batch_res.get("resolved_from_last_take")
+                    if isinstance(llm_resolved, list) and any(isinstance(x, str) and x.strip() for x in llm_resolved):
+                        resolved_from_last = [x.strip() for x in llm_resolved if isinstance(x, str) and x.strip()][:4]
+                    llm_persistent = batch_res.get("persistent_focus_areas")
+                    if isinstance(llm_persistent, list) and any(isinstance(x, str) and x.strip() for x in llm_persistent):
+                        persistent_focus = [x.strip() for x in llm_persistent if isinstance(x, str) and x.strip()][:4]
                 else:
                     fallback_reason = "empty_batch_llm_response"
             except Exception as exc:
@@ -613,12 +779,18 @@ class DanceFeedbackEngine:
         fb_report = DanceFeedbackReport(
             genre=genre_name,
             reference_profile_id=report.overall_performance.reference_profile_id,
+            song_name=song_name,
+            routine_key=routine_key,
+            take_number=int(max(1, take_number)),
+            previous_job_id=previous_job_id,
             overall_score=report.overall_performance.overall_score,
             movement_accuracy_score=report.overall_performance.movement_accuracy_score,
             alignment_confidence_score=report.overall_performance.alignment_confidence_score,
             immediate_corrections=immediate,
             movement_specific_corrections=movement_feedbacks,
             practice_recommendations=practice_recs,
+            resolved_from_last_take=resolved_from_last,
+            persistent_focus_areas=persistent_focus,
             used_llm_phrasing=used_llm_any,
         )
 
