@@ -1,34 +1,57 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Download, FlipHorizontal, Pause, Play, Sparkles } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Download,
+  FlipHorizontal,
+  Maximize2,
+  Pause,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Sparkles,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { getComparisonMedia, resolveApiUrl } from "../../lib/secureApi";
+import { DEMO_REVIEW_PAYLOAD } from "../../lib/demoData";
 import { SEVERITY_PALETTE, type ComparisonMediaPayload } from "../../types/twoStage";
+import { BiomechanicalCanvas } from "./BiomechanicalCanvas";
 
 interface PerformanceReviewViewProps {
   jobId: string | null;
+  demoMode?: boolean;
   onStartNewSession: () => void;
 }
 
-const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5];
+const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1];
 
 export function PerformanceReviewView({
   jobId,
+  demoMode = false,
   onStartNewSession,
 }: PerformanceReviewViewProps) {
-  const [payload, setPayload] = useState<ComparisonMediaPayload | null>(null);
+  const isDemoSession = demoMode || Boolean(jobId && jobId.startsWith("demo_"));
+
+  const [fetchedPayload, setFetchedPayload] = useState<ComparisonMediaPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
   const [playbackRate, setPlaybackRate] = useState(1);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [showOverlayLegend, setShowOverlayLegend] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(isDemoSession);
+  const [isMuted, setIsMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState(isDemoSession ? 6.4 : 0);
+  const [videoDuration, setVideoDuration] = useState(16.0);
+  const [stageMode, setStageMode] = useState<"split" | "overlay">("split");
+  const [showSkeleton, setShowSkeleton] = useState(true);
   const [activeTab, setActiveTab] = useState<"corrections" | "joints" | "segments">("corrections");
+  const [severityFilter, setSeverityFilter] = useState<"all" | "critical" | "moderate" | "minor">("all");
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!jobId) {
+    if (!jobId || isDemoSession) {
       return;
     }
     let cancelled = false;
@@ -38,7 +61,7 @@ export function PerformanceReviewView({
       setError(null);
       return getComparisonMedia(jobId)
         .then((res) => {
-          if (!cancelled) setPayload(res);
+          if (!cancelled) setFetchedPayload(res);
         })
         .catch((err) => {
           if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load review.");
@@ -50,22 +73,108 @@ export function PerformanceReviewView({
     return () => {
       cancelled = true;
     };
-  }, [jobId]);
+  }, [jobId, isDemoSession]);
 
+  const payload = isDemoSession ? DEMO_REVIEW_PAYLOAD : fetchedPayload;
   const report = payload?.report;
   const comp = report?.comparison;
   const fb = report?.feedback;
   const alignedEvents = report?.render_result?.aligned_events || [];
   const videoSrc = payload?.video_url ? resolveApiUrl(payload.video_url) : null;
+  const duration = videoSrc
+    ? videoDuration
+    : comp?.overall_performance?.reference_duration_sec || report?.render_result?.duration_sec || 16.0;
 
-  const seekTo = (seconds: number) => {
+  // Smooth RAF clock when playing the interactive skeletal canvas stage (demo or pre-MP4)
+  useEffect(() => {
+    if (videoSrc || !isPlaying) return;
+    let rafId = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, (now - last) / 1000) * playbackRate;
+      last = now;
+      setCurrentTime((prev) => {
+        const next = prev + dt;
+        return next >= duration ? 0 : next;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [videoSrc, isPlaying, playbackRate, duration]);
+
+  const seekTo = useCallback(
+    (seconds: number) => {
+      const clamped = Math.max(0, Math.min(seconds, duration));
+      const vid = videoRef.current;
+      if (vid && videoSrc) {
+        vid.currentTime = clamped;
+      }
+      setCurrentTime(clamped);
+    },
+    [duration, videoSrc]
+  );
+
+  const togglePlay = useCallback(() => {
     const vid = videoRef.current;
-    if (!vid) return;
-    vid.currentTime = Math.max(0, Math.min(seconds, vid.duration || seconds));
-    setCurrentTime(vid.currentTime);
-    vid.play().catch(() => undefined);
-    setIsPlaying(true);
+    if (vid && videoSrc) {
+      if (vid.paused) {
+        vid.play().catch(() => undefined);
+        setIsPlaying(true);
+      } else {
+        vid.pause();
+        setIsPlaying(false);
+      }
+    } else {
+      setIsPlaying((p) => !p);
+    }
+  }, [videoSrc]);
+
+  const setSpeed = (rate: number) => {
+    setPlaybackRate(rate);
+    if (videoRef.current) videoRef.current.playbackRate = rate;
   };
+
+  const toggleMute = useCallback(() => {
+    setIsMuted((m) => {
+      if (videoRef.current) videoRef.current.muted = !m;
+      return !m;
+    });
+  }, []);
+
+  const toggleFullscreen = () => {
+    const el = stageContainerRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => undefined);
+    } else {
+      el.requestFullscreen().catch(() => undefined);
+    }
+  };
+
+  // Studio keyboard shortcuts: Space play/pause, ←/→ step 0.5s, S skeleton, M mute
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        seekTo(currentTime - 0.5);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        seekTo(currentTime + 0.5);
+      } else if (e.key.toLowerCase() === "s") {
+        setShowSkeleton((v) => !v);
+      } else if (e.key.toLowerCase() === "m") {
+        toggleMute();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [togglePlay, seekTo, currentTime, toggleMute]);
 
   const resolveAlignedSeekTime = (
     studentTimestampS: number,
@@ -83,176 +192,267 @@ export function PerformanceReviewView({
     return matched ? matched.aligned_video_timestamp_s : studentTimestampS;
   };
 
-  const togglePlay = () => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    if (vid.paused) {
-      vid.play().catch(() => undefined);
-      setIsPlaying(true);
-    } else {
-      vid.pause();
-      setIsPlaying(false);
-    }
+  const formatTime = (s: number) => {
+    const mins = Math.floor(s / 60);
+    const secs = Math.floor(s % 60);
+    const cs = Math.floor((s % 1) * 100);
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
   };
 
-  const setSpeed = (rate: number) => {
-    setPlaybackRate(rate);
-    if (videoRef.current) videoRef.current.playbackRate = rate;
-  };
+  const filteredCorrections = useMemo(() => {
+    const all = fb?.immediate_corrections || [];
+    if (severityFilter === "all") return all;
+    return all.filter((c) => {
+      const s = c.severity.toLowerCase();
+      if (severityFilter === "critical") return s === "critical" || s === "severe";
+      return s === severityFilter;
+    });
+  }, [fb, severityFilter]);
 
-  const mirrorDetected = Boolean(
-    comp?.mirror_detected || comp?.temporal_alignment?.mirror_detected
-  );
-
-  // Use ONLY backend-calibrated joint_similarity_score + mean_deviation_deg (fixes P1-16)
+  const mirrorDetected = Boolean(comp?.mirror_detected || comp?.temporal_alignment?.mirror_detected);
   const jointStats = useMemo(() => comp?.joint_angle_deviations || [], [comp]);
 
-  if (!jobId) {
+  if (!jobId && !demoMode) {
     return (
-      <div className="studio-card p-12 text-center">
-        <h1 className="text-xl font-semibold text-[#141619]">Performance Review</h1>
-        <p className="text-sm text-[#5A5E66] mt-2 mb-5">
-          Select a completed comparison session from Overview or Sessions to inspect synchronized playback and coaching cues.
+      <div className="studio-card p-10 sm:p-14 text-center max-w-xl mx-auto animate-stage-in">
+        <h1 className="text-xl font-semibold tracking-[-0.025em] text-[#141619]">Performance Review</h1>
+        <p className="text-sm text-[#5A5E66] mt-2 mb-6">
+          Select a completed comparison session from Overview or Sessions to launch synchronized cinema playback.
         </p>
-        <button type="button" onClick={onStartNewSession} className="studio-btn-primary px-4 py-2 text-sm">
+        <button type="button" onClick={onStartNewSession} className="studio-btn-primary px-5 py-2.5 text-sm">
           New Practice Session
         </button>
       </div>
     );
   }
 
-  if (loading) {
+  if (loading && !isDemoSession) {
     return (
-      <div className="studio-card p-12 text-center text-sm text-[#5A5E66]">
-        Loading synchronized review workspace...
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 animate-stage-in">
+        <div className="xl:col-span-8 studio-skeleton aspect-video w-full rounded-xl" />
+        <div className="xl:col-span-4 space-y-4">
+          <div className="studio-skeleton h-32 w-full rounded-xl" />
+          <div className="studio-skeleton h-64 w-full rounded-xl" />
+        </div>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div role="alert" className="studio-card p-8 border-[#C53030]/40 bg-[#FBE9E9] text-sm text-[#C53030]">
+      <div role="alert" className="studio-card p-6 bg-[#FBE9E9] text-sm text-[#C53030]">
         {error}
       </div>
     );
   }
 
-  const formatTime = (s: number) => {
-    const mins = Math.floor(s / 60);
-    const secs = s % 60;
-    return `${String(mins).padStart(2, "0")}:${secs.toFixed(1).padStart(4, "0")}`;
+  const heatmapColor = (score: number) => {
+    if (score >= 60) return "#2D6A68";
+    if (score >= 45) return "#B7791F";
+    return "#C53030";
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 animate-stage-in">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="font-mono text-xs text-[#5A5E66]">{jobId}</p>
-          <div className="flex items-center gap-2.5 mt-0.5">
-            <h1 className="text-2xl font-semibold tracking-tight text-[#141619]">
-              Performance Review
-            </h1>
-            {mirrorDetected && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FBF3E2] text-[#97610F] text-[11px] font-medium border border-[#97610F]/20">
-                <FlipHorizontal className="w-3 h-3" />
-                Mirror Detected
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-[11px] text-[#5A5E66]">{payload?.job_id}</span>
+            {isDemoSession && (
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#F7EBE7] text-[#B85038] text-[10px] font-mono font-medium uppercase tracking-wide">
+                Interactive Demo
               </span>
             )}
           </div>
+          <h1 className="text-2xl font-semibold tracking-[-0.025em] text-[#141619] mt-0.5">
+            Performance Review
+          </h1>
         </div>
-        {videoSrc && (
-          <a
-            href={videoSrc}
-            download={`aidance_${jobId}.mp4`}
-            className="studio-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs"
+        <div className="flex items-center gap-2">
+          {videoSrc && (
+            <a
+              href={videoSrc}
+              download={`aidance_${payload?.job_id}.mp4`}
+              className="studio-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export MP4
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={onStartNewSession}
+            className="studio-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs"
           >
-            <Download className="w-3.5 h-3.5" />
-            Download MP4
-          </a>
-        )}
+            New Practice Take
+          </button>
+        </div>
       </header>
 
-      {/* Split-screen Flagship Workspace: 65% Dark Video Stage + 35% Coaching Inspector */}
+      {/* Flagship 65 / 35 Split Workspace */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        {/* Left: True Studio Dark Stage (#0E1013) */}
+        {/* Left: Cinema-Grade Studio Dark Stage (#0E1013) */}
         <section
+          ref={stageContainerRef}
           aria-label="Synchronized comparison video player"
-          className="xl:col-span-8 rounded-xl bg-[#0E1013] border border-[#262A31] overflow-hidden text-[#F3F4F6]"
+          className="xl:col-span-8 rounded-2xl bg-[#0E1013] border border-[#262A31] overflow-hidden text-[#F3F4F6] shadow-[0_20px_50px_rgba(14,16,19,0.28)]"
         >
-          <div className="aspect-video bg-[#0E1013] flex items-center justify-center relative">
+          {/* Custom Top Chrome */}
+          <div className="px-4 py-2.5 bg-[#14171C] border-b border-[#262A31] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="text-xs font-medium text-white truncate">
+                {isDemoSession
+                  ? "Teentaal Hastak & Tatkar — Phrase 1"
+                  : comp?.overall_performance.reference_profile_id || "Comparison Take"}
+              </span>
+              {mirrorDetected && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#2B2214] text-[#F5C16C] text-[10px] font-mono border border-[#6E5322]/60 shrink-0">
+                  <FlipHorizontal className="w-3 h-3" />
+                  Mirror Auto-Aligned
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Split / Overlay Pill */}
+              <div className="inline-flex rounded-md bg-[#0E1013] border border-[#262A31] p-0.5 text-[10px] font-mono">
+                {(["split", "overlay"] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setStageMode(m)}
+                    className={`px-2 py-1 rounded capitalize transition-colors ${
+                      stageMode === m ? "bg-[#262A31] text-white" : "text-[#9CA3AF] hover:text-white"
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSkeleton((v) => !v)}
+                className={`px-2.5 py-1 rounded-md border text-[10px] font-mono transition-colors ${
+                  showSkeleton
+                    ? "border-[#2D6A68] bg-[#162C2B] text-[#5EEAD4]"
+                    : "border-[#262A31] bg-[#0E1013] text-[#9CA3AF] hover:text-white"
+                }`}
+              >
+                Skeleton {showSkeleton ? "ON" : "OFF"}
+              </button>
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label="Toggle fullscreen"
+                className="p-1.5 rounded-md border border-[#262A31] bg-[#0E1013] text-[#9CA3AF] hover:text-white"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Stage Viewport (real MP4 or live animated BiomechanicalCanvas — never blank black) */}
+          <div className="aspect-[16/9] bg-[#0E1013] relative">
             {videoSrc ? (
               <video
                 ref={videoRef}
                 src={videoSrc}
+                muted={isMuted}
                 playsInline
                 onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+                onLoadedMetadata={(e) => setVideoDuration(e.currentTarget.duration || 16)}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 className="w-full h-full object-contain"
               />
             ) : (
-              <p className="text-sm text-[#9CA3AF]">
-                No rendered comparison video available for this job.
-              </p>
+              <BiomechanicalCanvas
+                mode={stageMode}
+                showSkeleton={showSkeleton}
+                timeSec={currentTime}
+                durationSec={duration}
+                isPlaying={isPlaying}
+              />
             )}
           </div>
 
-          {/* Transport & Speed Controls */}
-          <div className="p-4 border-t border-[#262A31] bg-[#171A1F] space-y-3">
-            {/* Scrubber + Movement segments markers */}
-            <div className="space-y-1.5">
-              <input
-                type="range"
-                aria-label="Video seek timeline"
-                min={0}
-                max={duration || 1}
-                step={0.05}
-                value={currentTime}
-                onChange={(e) => seekTo(Number(e.target.value))}
-                className="w-full accent-[#B85038] cursor-pointer"
-              />
-              {comp?.movement_specific_scores && comp.movement_specific_scores.length > 0 && (
-                <div className="flex gap-1 h-1.5" aria-label="Movement segments">
-                  {comp.movement_specific_scores.map((seg) => (
-                    <button
-                      key={seg.segment_id}
-                      type="button"
-                      title={`Segment ${seg.segment_id + 1}: ${seg.segment_similarity_score.toFixed(0)}%`}
-                      onClick={() => seekTo(resolveAlignedSeekTime(seg.student_start_time_sec))}
-                      className="flex-1 rounded-sm transition-opacity hover:opacity-80"
-                      style={{
-                        backgroundColor:
-                          seg.segment_similarity_score >= 80
-                            ? "#2D6A68"
-                            : seg.segment_similarity_score >= 60
-                            ? "#B7791F"
-                            : "#C53030",
-                      }}
-                    />
-                  ))}
+          {/* Heatmap Bar + Scrubber + Custom Transport */}
+          <div className="p-4 border-t border-[#262A31] bg-[#14171C] space-y-3">
+            {/* DTW Movement-Segment Heatmap Bar */}
+            {comp?.movement_specific_scores && comp.movement_specific_scores.length > 0 && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#9CA3AF]">
+                  <span>DTW SEGMENT HEATMAP</span>
+                  <span className="hidden sm:inline">Teal ≥60 · Amber 45–59 · Crimson &lt;45</span>
                 </div>
-              )}
-            </div>
+                <div className="flex gap-1 h-2.5" aria-label="Movement segment heatmap">
+                  {comp.movement_specific_scores.map((seg) => {
+                    const segStart = resolveAlignedSeekTime(seg.student_start_time_sec);
+                    const segEnd = resolveAlignedSeekTime(seg.student_end_time_sec);
+                    const isActiveSeg = currentTime >= segStart && currentTime < segEnd;
+                    return (
+                      <button
+                        key={seg.segment_id}
+                        type="button"
+                        onClick={() => seekTo(segStart)}
+                        title={`Phrase ${seg.segment_id + 1}: ${seg.segment_similarity_score.toFixed(1)}%`}
+                        className={`flex-1 rounded-[3px] transition-all hover:opacity-90 ${
+                          isActiveSeg ? "ring-1 ring-white ring-offset-1 ring-offset-[#14171C]" : "opacity-80"
+                        }`}
+                        style={{ backgroundColor: heatmapColor(seg.segment_similarity_score) }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
+            {/* Custom Scrubber */}
+            <input
+              type="range"
+              aria-label="Timeline scrubber"
+              min={0}
+              max={duration || 1}
+              step={0.05}
+              value={Math.min(currentTime, duration)}
+              onChange={(e) => seekTo(Number(e.target.value))}
+              className="w-full studio-scrubber"
+            />
+
+            {/* Transport Row */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => seekTo(currentTime - 0.5)}
+                  aria-label="Step back 0.5 seconds"
+                  className="p-1.5 rounded-md text-[#9CA3AF] hover:text-white hover:bg-[#262A31] transition-colors"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
                 <button
                   type="button"
                   onClick={togglePlay}
-                  disabled={!videoSrc}
-                  aria-label={isPlaying ? "Pause video" : "Play video"}
-                  className="h-8 w-8 rounded-full bg-[#B85038] text-white flex items-center justify-center hover:bg-[#9E422C] disabled:opacity-40"
+                  aria-label={isPlaying ? "Pause" : "Play"}
+                  className="h-9 w-9 rounded-full bg-[#B85038] text-white flex items-center justify-center hover:bg-[#9E422C] transition-colors"
                 >
                   {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
                 </button>
-                <span className="font-mono text-xs tabular-nums text-[#F3F4F6]">
+                <button
+                  type="button"
+                  onClick={() => seekTo(currentTime + 0.5)}
+                  aria-label="Step forward 0.5 seconds"
+                  className="p-1.5 rounded-md text-[#9CA3AF] hover:text-white hover:bg-[#262A31] transition-colors"
+                >
+                  <RotateCw className="w-4 h-4" />
+                </button>
+                <span className="ml-1 font-mono text-xs tabular-nums text-white">
                   {formatTime(currentTime)} <span className="text-[#9CA3AF]">/ {formatTime(duration)}</span>
                 </span>
               </div>
 
               <div className="flex items-center gap-2">
-                <div className="inline-flex items-center rounded-md border border-[#262A31] bg-[#0E1013] p-0.5">
+                <div className="inline-flex rounded-md border border-[#262A31] bg-[#0E1013] p-0.5">
                   {SPEED_OPTIONS.map((r) => (
                     <button
                       key={r}
@@ -264,88 +464,93 @@ export function PerformanceReviewView({
                           : "text-[#9CA3AF] hover:text-white"
                       }`}
                     >
-                      {r}x
+                      {r === 1 ? "1.0x" : `${r}x`}
                     </button>
                   ))}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setShowOverlayLegend((v) => !v)}
-                  className="px-2.5 py-1 rounded-md border border-[#262A31] text-[11px] text-[#9CA3AF] hover:text-white"
+                  onClick={toggleMute}
+                  aria-label={isMuted ? "Unmute" : "Mute"}
+                  className="p-1.5 rounded-md border border-[#262A31] bg-[#0E1013] text-[#9CA3AF] hover:text-white"
                 >
-                  {showOverlayLegend ? "Hide Legend" : "Legend"}
+                  {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
                 </button>
               </div>
             </div>
 
-            {showOverlayLegend && (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-2 border-t border-[#262A31]">
+            {/* Keyboard hint + severity legend */}
+            <div className="pt-2.5 border-t border-[#262A31] flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#9CA3AF]">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 {SEVERITY_PALETTE.map((lvl) => (
-                  <span key={lvl.level} className="inline-flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full"
-                      style={{ backgroundColor: lvl.hex }}
-                    />
-                    <span className="font-mono">{lvl.label}</span>
-                    <span>({lvl.range})</span>
+                  <span key={lvl.level} className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: lvl.hex }} />
+                    <span>{lvl.label}</span>
                   </span>
                 ))}
               </div>
-            )}
+              <span className="hidden md:inline">
+                Space Play · ←/→ ±0.5s · S Skeleton · M Mute
+              </span>
+            </div>
           </div>
         </section>
 
         {/* Right: Coaching Inspector (35%) */}
-        <aside
-          aria-label="Coaching inspector"
-          className="xl:col-span-4 space-y-4"
-        >
-          {/* Overall calibrated scores */}
+        <aside aria-label="Coaching inspector" className="xl:col-span-4 space-y-4">
+          {/* Score Card */}
           <div className="studio-card p-5 space-y-4">
             <div className="flex items-end justify-between">
               <div>
-                <p className="text-xs font-medium text-[#5A5E66]">Overall Score</p>
-                <p className="font-mono text-3xl font-semibold tabular-nums text-[#141619]">
+                <p className="text-[11px] font-medium uppercase tracking-wider text-[#5A5E66]">
+                  Overall Score
+                </p>
+                <p className="font-mono text-3xl font-semibold tabular-nums text-[#141619] mt-0.5">
                   {comp ? `${comp.overall_performance.overall_score.toFixed(1)}%` : "—"}
                 </p>
               </div>
-              <span className="text-[11px] font-mono text-[#5A5E66] uppercase">
-                {comp?.overall_performance.genre_applied || "—"}
-              </span>
+              <div className="text-right">
+                <span className="inline-flex px-2 py-0.5 rounded-full bg-[#E6F1F0] text-[#2D6A68] text-[10px] font-mono uppercase">
+                  {comp?.overall_performance.genre_applied || "—"}
+                </span>
+                <p className="font-mono text-[10px] text-[#5A5E66] mt-1 tabular-nums">
+                  Conf {comp ? `${comp.overall_performance.alignment_confidence_score.toFixed(0)}%` : "—"}
+                </p>
+              </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 pt-3 border-t border-[#E5E4DF] text-xs">
+            <div className="grid grid-cols-3 gap-3 pt-3 border-t border-[#E5E4DF] text-xs">
               <div>
-                <p className="text-[#5A5E66]">Spatial</p>
-                <p className="font-mono font-semibold tabular-nums text-[#141619]">
+                <p className="text-[#5A5E66] text-[11px]">Spatial</p>
+                <p className="font-mono font-semibold tabular-nums text-[#141619] mt-0.5">
                   {comp ? `${comp.spatial_similarity.normalized_geometry_score.toFixed(0)}%` : "—"}
                 </p>
               </div>
               <div>
-                <p className="text-[#5A5E66]">Rhythm</p>
-                <p className="font-mono font-semibold tabular-nums text-[#141619]">
+                <p className="text-[#5A5E66] text-[11px]">Rhythm</p>
+                <p className="font-mono font-semibold tabular-nums text-[#141619] mt-0.5">
                   {comp ? `${comp.rhythm_alignment.rhythm_score.toFixed(0)}%` : "—"}
                 </p>
               </div>
               <div>
-                <p className="text-[#5A5E66]">Tempo</p>
-                <p className="font-mono font-semibold tabular-nums text-[#141619]">
+                <p className="text-[#5A5E66] text-[11px]">Tempo Ratio</p>
+                <p className="font-mono font-semibold tabular-nums text-[#141619] mt-0.5">
                   {comp ? `${comp.overall_performance.tempo_ratio.toFixed(2)}x` : "—"}
                 </p>
               </div>
             </div>
           </div>
 
-          {/* Coach Summary (surfaced from backend — fixes P2-23) */}
+          {/* Editorial Coach Summary */}
           {fb?.coach_summary && (
-            <div className="studio-card p-4 space-y-2">
+            <div className="studio-card p-4 border-l-2 border-l-[#B85038] space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#141619]">
                   <Sparkles className="w-3.5 h-3.5 text-[#B85038]" />
                   Coach Summary
                 </span>
                 {fb.llm_model_used && (
-                  <span className="font-mono text-[10px] text-[#5A5E66] truncate max-w-[160px]">
+                  <span className="font-mono text-[10px] text-[#5A5E66] truncate max-w-[150px]">
                     {fb.llm_model_used}
                   </span>
                 )}
@@ -360,7 +565,7 @@ export function PerformanceReviewView({
               {[
                 { key: "corrections" as const, label: "Cues" },
                 { key: "joints" as const, label: "Joints" },
-                { key: "segments" as const, label: "Segments" },
+                { key: "segments" as const, label: "Phrases" },
               ].map((t) => (
                 <button
                   key={t.key}
@@ -379,35 +584,67 @@ export function PerformanceReviewView({
               ))}
             </div>
 
+            {/* Severity filter pills on Cues tab */}
+            {activeTab === "corrections" && (
+              <div className="px-3.5 py-2.5 border-b border-[#E5E4DF] flex items-center gap-1.5 overflow-x-auto">
+                {(["all", "critical", "moderate", "minor"] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSeverityFilter(s)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium capitalize whitespace-nowrap transition-colors ${
+                      severityFilter === s
+                        ? "bg-[#141619] text-white"
+                        : "bg-[#F1F0EB] text-[#5A5E66] hover:text-[#141619]"
+                    }`}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="max-h-[420px] overflow-y-auto divide-y divide-[#E5E4DF]">
               {activeTab === "corrections" &&
-                ((fb?.immediate_corrections || []).length === 0 ? (
-                  <p className="p-5 text-xs text-[#5A5E66]">No priority deviations flagged.</p>
+                (filteredCorrections.length === 0 ? (
+                  <p className="p-5 text-xs text-[#5A5E66]">No cues match this severity filter.</p>
                 ) : (
-                  fb?.immediate_corrections.map((item, idx) => {
+                  filteredCorrections.map((item, idx) => {
                     const seekT = resolveAlignedSeekTime(
                       item.timestamp,
                       item.aligned_video_timestamp_s,
                       item.joint_name
                     );
+                    const isActive = Math.abs(currentTime - seekT) < 0.85;
+                    const sevColor =
+                      item.severity === "critical" || item.severity === "severe"
+                        ? "#C53030"
+                        : item.severity === "moderate"
+                        ? "#B7791F"
+                        : "#2D6A68";
                     return (
                       <button
                         key={`${item.joint_name}-${idx}`}
                         type="button"
                         onClick={() => seekTo(seekT)}
-                        className="w-full text-left p-4 hover:bg-[#F7F6F3] transition-colors space-y-1.5"
+                        className={`w-full text-left p-4 transition-colors border-l-[3px] space-y-1.5 ${
+                          isActive ? "bg-[#F7EBE7]/65" : "hover:bg-[#F7F6F3]"
+                        }`}
+                        style={{ borderLeftColor: sevColor }}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-[#141619] capitalize">
                             {item.joint_name.replaceAll("_", " ")}
                           </span>
-                          <span className="font-mono text-[11px] tabular-nums text-[#B85038]">
-                            Seek {formatTime(seekT)}
+                          <span
+                            className="font-mono text-[10px] font-semibold tabular-nums px-1.5 py-0.5 rounded text-white"
+                            style={{ backgroundColor: sevColor }}
+                          >
+                            {item.angular_deviation.toFixed(1)}°
                           </span>
                         </div>
-                        <p className="font-mono text-[11px] tabular-nums text-[#5A5E66]">
-                          {item.student_angle.toFixed(0)}° vs target {item.reference_angle.toFixed(0)}° (Δ{" "}
-                          {item.angular_deviation.toFixed(0)}°)
+                        <p className="font-mono text-[10px] tabular-nums text-[#5A5E66]">
+                          Aligned {seekT.toFixed(2)}s · Raw {item.timestamp.toFixed(2)}s
                         </p>
                         <p className="text-xs text-[#5A5E66] leading-relaxed">
                           {item.suggested_correction}
@@ -419,7 +656,7 @@ export function PerformanceReviewView({
 
               {activeTab === "joints" &&
                 (jointStats.length === 0 ? (
-                  <p className="p-5 text-xs text-[#5A5E66]">No joint statistics available.</p>
+                  <p className="p-5 text-xs text-[#5A5E66]">No calibrated joint metrics available.</p>
                 ) : (
                   jointStats.map((j) => (
                     <div key={j.joint_name} className="p-4 space-y-1.5">
@@ -433,7 +670,7 @@ export function PerformanceReviewView({
                       </div>
                       <div className="h-1.5 rounded-full bg-[#E5E4DF] overflow-hidden">
                         <div
-                          className="h-full"
+                          className="h-full transition-all"
                           style={{
                             width: `${Math.max(4, Math.min(100, j.joint_similarity_score))}%`,
                             backgroundColor:
@@ -445,9 +682,9 @@ export function PerformanceReviewView({
                           }}
                         />
                       </div>
-                      <p className="font-mono text-[11px] tabular-nums text-[#5A5E66]">
-                        Mean error {j.mean_deviation_deg.toFixed(1)}° · P95 {j.p95_deviation_deg.toFixed(1)}° ·{" "}
-                        {Math.round(j.within_tolerance_ratio * 100)}% in tol
+                      <p className="font-mono text-[10px] tabular-nums text-[#5A5E66]">
+                        Mean Δ {j.mean_deviation_deg.toFixed(1)}° · Max {j.max_deviation_deg.toFixed(1)}° ·{" "}
+                        {Math.round(j.within_tolerance_ratio * 100)}% in tolerance
                       </p>
                     </div>
                   ))
@@ -455,29 +692,38 @@ export function PerformanceReviewView({
 
               {activeTab === "segments" &&
                 ((fb?.movement_specific_corrections || []).length === 0 ? (
-                  <p className="p-5 text-xs text-[#5A5E66]">No movement segments available.</p>
+                  <p className="p-5 text-xs text-[#5A5E66]">No movement phrases available.</p>
                 ) : (
-                  fb?.movement_specific_corrections.map((seg) => (
-                    <button
-                      key={seg.segment_id}
-                      type="button"
-                      onClick={() => seekTo(resolveAlignedSeekTime(seg.student_time_range[0]))}
-                      className="w-full text-left p-4 hover:bg-[#F7F6F3] transition-colors space-y-1"
-                    >
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-[#141619]">{seg.movement_name}</span>
-                        <span className="font-mono tabular-nums text-[#5A5E66]">
-                          {seg.assessment_status === "UNDETECTED"
-                            ? "UNDETECTED"
-                            : `${seg.segment_similarity_score.toFixed(0)}%`}
-                        </span>
-                      </div>
-                      <p className="font-mono text-[11px] tabular-nums text-[#5A5E66]">
-                        {seg.student_time_range[0].toFixed(1)}s – {seg.student_time_range[1].toFixed(1)}s
-                      </p>
-                      <p className="text-xs text-[#5A5E66]">{seg.summary}</p>
-                    </button>
-                  ))
+                  fb?.movement_specific_corrections.map((seg) => {
+                    const startT = resolveAlignedSeekTime(seg.student_time_range[0]);
+                    return (
+                      <button
+                        key={seg.segment_id}
+                        type="button"
+                        onClick={() => seekTo(startT)}
+                        className="w-full text-left p-4 hover:bg-[#F7F6F3] transition-colors space-y-1"
+                      >
+                        <div className="flex items-center justify-between text-xs gap-2">
+                          <span className="font-semibold text-[#141619] truncate">
+                            {seg.movement_name}
+                          </span>
+                          <span
+                            className="font-mono text-[11px] font-semibold tabular-nums shrink-0"
+                            style={{ color: heatmapColor(seg.segment_similarity_score) }}
+                          >
+                            {seg.assessment_status === "UNDETECTED"
+                              ? "UNDETECTED"
+                              : `${seg.segment_similarity_score.toFixed(0)}%`}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[10px] tabular-nums text-[#5A5E66]">
+                          Aligned {startT.toFixed(2)}s · Raw {seg.student_time_range[0].toFixed(1)}s–
+                          {seg.student_time_range[1].toFixed(1)}s
+                        </p>
+                        <p className="text-xs text-[#5A5E66]">{seg.summary}</p>
+                      </button>
+                    );
+                  })
                 ))}
             </div>
           </div>

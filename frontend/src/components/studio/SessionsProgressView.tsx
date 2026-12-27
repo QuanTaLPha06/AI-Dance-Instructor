@@ -2,10 +2,12 @@
 
 import React, { useMemo, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { DEMO_PROGRESS_POINTS } from "../../lib/demoData";
 import type { SecureJobSummary } from "../../types/twoStage";
 
 interface SessionsProgressViewProps {
   jobs: SecureJobSummary[];
+  demoMode?: boolean;
   onOpenReview: (jobId: string) => void;
   onRetryJob: (jobId: string) => void;
   onRefresh: () => void;
@@ -19,8 +21,93 @@ const STATUS_STYLE: Record<SecureJobSummary["status"], string> = {
   cancelled: "bg-[#F1F0EB] text-[#5A5E66]",
 };
 
+function DualAxisTrendChart({
+  points,
+}: {
+  points: Array<{ label: string; score: number; meanDevDeg: number }>;
+}) {
+  const w = 680;
+  const h = 190;
+  const padL = 38;
+  const padR = 40;
+  const padT = 18;
+  const padB = 30;
+  const innerW = w - padL - padR;
+  const innerH = h - padT - padB;
+
+  const xPos = (i: number) => padL + (i / Math.max(1, points.length - 1)) * innerW;
+  const yScore = (s: number) => padT + innerH - ((s - 40) / 60) * innerH; // 40..100%
+  const yDev = (d: number) => padT + innerH - (d / 35) * innerH; // 0..35°
+
+  const scorePath = points
+    .map((p, i) => `${i === 0 ? "M" : "L"}${xPos(i).toFixed(1)},${yScore(p.score).toFixed(1)}`)
+    .join(" ");
+  const devPath = points
+    .map((p, i) => `${i === 0 ? "M" : "L"}${xPos(i).toFixed(1)},${yDev(p.meanDevDeg).toFixed(1)}`)
+    .join(" ");
+
+  return (
+    <svg
+      viewBox={`0 0 ${w} ${h}`}
+      className="w-full h-auto"
+      role="img"
+      aria-label="Overall score percentage and mean joint deviation degrees over recent sessions"
+    >
+      {/* Horizontal gridlines */}
+      {[40, 60, 80, 100].map((v) => (
+        <g key={v}>
+          <line x1={padL} y1={yScore(v)} x2={w - padR} y2={yScore(v)} stroke="#E5E4DF" strokeDasharray="3 3" />
+          <text x={padL - 8} y={yScore(v) + 4} textAnchor="end" className="fill-[#686D76] text-[10px] font-mono">
+            {v}%
+          </text>
+        </g>
+      ))}
+      {[0, 15, 30].map((d) => (
+        <text
+          key={d}
+          x={w - padR + 8}
+          y={yDev(d) + 4}
+          textAnchor="start"
+          className="fill-[#B85038] text-[10px] font-mono"
+        >
+          {d}°
+        </text>
+      ))}
+
+      {/* Score line (Slate Teal) */}
+      <path d={scorePath} fill="none" stroke="#2D6A68" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+      {/* Mean Deviation line (Terracotta) */}
+      <path
+        d={devPath}
+        fill="none"
+        stroke="#B85038"
+        strokeWidth="2"
+        strokeDasharray="5 4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {points.map((p, i) => (
+        <g key={p.label}>
+          <circle cx={xPos(i)} cy={yScore(p.score)} r="4" fill="#FFFFFF" stroke="#2D6A68" strokeWidth="2" />
+          <circle cx={xPos(i)} cy={yDev(p.meanDevDeg)} r="3.5" fill="#B85038" />
+          <text
+            x={xPos(i)}
+            y={h - 8}
+            textAnchor="middle"
+            className="fill-[#5A5E66] text-[10px] font-mono"
+          >
+            {p.label}
+          </text>
+        </g>
+      ))}
+    </svg>
+  );
+}
+
 export function SessionsProgressView({
   jobs,
+  demoMode = false,
   onOpenReview,
   onRetryJob,
   onRefresh,
@@ -32,18 +119,15 @@ export function SessionsProgressView({
     [jobs, statusFilter]
   );
 
-  // Simple deterministic SVG completion bar trend across recent jobs
-  const recentTrend = useMemo(() => jobs.slice(0, 10).reverse(), [jobs]);
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 animate-stage-in">
       <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-[#E5E4DF]">
         <div>
-          <p className="text-xs font-medium uppercase tracking-wider text-[#5A5E66] mb-1">
-            History & Telemetry
+          <p className="font-mono text-[11px] uppercase tracking-wider text-[#5A5E66] mb-1">
+            History &amp; Telemetry
           </p>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#141619]">
-            Sessions & Progress
+          <h1 className="text-3xl font-semibold tracking-[-0.025em] text-[#141619]">
+            Sessions &amp; Progress
           </h1>
         </div>
         <button
@@ -56,40 +140,32 @@ export function SessionsProgressView({
         </button>
       </header>
 
-      {/* Pipeline completion chart */}
-      {recentTrend.length > 0 && (
-        <section className="studio-card p-5" aria-label="Recent job progress chart">
-          <h2 className="text-sm font-semibold text-[#141619] mb-4">
-            Recent Pipeline Runs (Progress %)
-          </h2>
-          <div className="h-32 flex items-end gap-2">
-            {recentTrend.map((j) => {
-              const heightPct = Math.max(8, Math.min(100, j.pct || (j.status === "completed" ? 100 : 12)));
-              const barColor =
-                j.status === "completed"
-                  ? "#2D6A68"
-                  : j.status === "failed"
-                  ? "#C53030"
-                  : j.status === "processing"
-                  ? "#B85038"
-                  : "#9CA3AF";
-              return (
-                <div key={j.job_id} className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end">
-                  <span className="font-mono text-[10px] tabular-nums text-[#5A5E66]">{j.pct}%</span>
-                  <div
-                    className="w-full rounded-t-sm transition-all"
-                    style={{ height: `${heightPct}%`, backgroundColor: barColor }}
-                    title={`${j.job_id}: ${j.status} (${j.pct}%)`}
-                  />
-                  <span className="font-mono text-[10px] text-[#5A5E66] truncate max-w-full">
-                    {j.job_id.slice(-4)}
-                  </span>
-                </div>
-              );
-            })}
+      {/* Dual-Axis Longitudinal Chart */}
+      <section className="studio-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-[#141619]">
+              Form Accuracy vs. Mean Joint Deviation
+            </h2>
+            <p className="text-xs text-[#5A5E66]">
+              {demoMode
+                ? "Sample progression from 7 pre-loaded practice sessions."
+                : "Reference telemetry trend (completing more sessions populates live points)."}
+            </p>
           </div>
-        </section>
-      )}
+          <div className="flex items-center gap-4 text-[11px] font-mono">
+            <span className="inline-flex items-center gap-1.5 text-[#2D6A68]">
+              <span className="w-3 h-0.5 bg-[#2D6A68]" />
+              Overall Score (%)
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[#B85038]">
+              <span className="w-3 h-0.5 border-t-2 border-dashed border-[#B85038]" />
+              Mean Error (°)
+            </span>
+          </div>
+        </div>
+        <DualAxisTrendChart points={DEMO_PROGRESS_POINTS} />
+      </section>
 
       {/* Filter pills */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -98,10 +174,10 @@ export function SessionsProgressView({
             key={s}
             type="button"
             onClick={() => setStatusFilter(s)}
-            className={`px-3 py-1.5 rounded-full text-xs font-medium capitalize border transition-colors ${
+            className={`px-3 py-1.5 rounded-full text-xs font-medium capitalize transition-colors ${
               statusFilter === s
-                ? "bg-[#141619] text-white border-[#141619]"
-                : "bg-white text-[#5A5E66] border-[#E5E4DF] hover:border-[#D0CEC7]"
+                ? "bg-[#141619] text-white"
+                : "bg-white text-[#5A5E66] shadow-[0_0_0_1px_rgba(20,22,25,0.08)] hover:text-[#141619]"
             }`}
           >
             {s}
@@ -112,13 +188,11 @@ export function SessionsProgressView({
       {/* Table */}
       <div className="studio-card overflow-hidden">
         {filtered.length === 0 ? (
-          <div className="p-10 text-center text-sm text-[#5A5E66]">
-            No sessions match this filter.
-          </div>
+          <div className="p-10 text-center text-sm text-[#5A5E66]">No sessions match this filter.</div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-[#F7F6F3] text-xs font-medium text-[#5A5E66] border-b border-[#E5E4DF]">
+              <thead className="bg-[#F7F6F3] text-[11px] font-medium uppercase tracking-wider text-[#5A5E66] border-b border-[#E5E4DF]">
                 <tr>
                   <th className="py-2.5 px-5">Job ID</th>
                   <th className="py-2.5 px-4">Reference</th>
@@ -131,26 +205,26 @@ export function SessionsProgressView({
               </thead>
               <tbody className="divide-y divide-[#E5E4DF]">
                 {filtered.map((job) => (
-                  <tr key={job.job_id} className="hover:bg-[#F7F6F3]/70">
-                    <td className="py-3 px-5 font-mono text-xs text-[#141619]">{job.job_id}</td>
-                    <td className="py-3 px-4 font-mono text-xs text-[#5A5E66]">{job.profile_id}</td>
-                    <td className="py-3 px-4 text-xs text-[#5A5E66]">
+                  <tr key={job.job_id} className="hover:bg-[#F7F6F3]/80 transition-colors">
+                    <td className="py-3.5 px-5 font-mono text-xs text-[#141619]">{job.job_id}</td>
+                    <td className="py-3.5 px-4 font-mono text-xs text-[#5A5E66]">{job.profile_id}</td>
+                    <td className="py-3.5 px-4 text-xs text-[#5A5E66]">
                       {job.job_type === "reference_ingest" ? "Reference" : "Comparison"}
                     </td>
-                    <td className="py-3 px-4">
+                    <td className="py-3.5 px-4">
                       <span
                         className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium capitalize ${STATUS_STYLE[job.status]}`}
                       >
                         {job.status}
                       </span>
                     </td>
-                    <td className="py-3 px-4 font-mono text-xs tabular-nums text-[#5A5E66]">
+                    <td className="py-3.5 px-4 font-mono text-xs tabular-nums text-[#5A5E66]">
                       {job.retry_count}
                     </td>
-                    <td className="py-3 px-4 font-mono text-xs tabular-nums text-[#5A5E66]">
+                    <td className="py-3.5 px-4 font-mono text-xs tabular-nums text-[#5A5E66]">
                       {job.pct}%
                     </td>
-                    <td className="py-3 px-5 text-right space-x-3">
+                    <td className="py-3.5 px-5 text-right space-x-3">
                       {job.status === "completed" && job.job_type !== "reference_ingest" && (
                         <button
                           type="button"

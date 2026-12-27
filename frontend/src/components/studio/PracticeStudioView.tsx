@@ -5,6 +5,8 @@ import {
   AlertCircle,
   Camera,
   CheckCircle2,
+  Clock,
+  FileVideo,
   Loader2,
   Square,
   Upload,
@@ -29,48 +31,58 @@ import type {
 interface PracticeStudioViewProps {
   references: ReferenceSummaryItem[];
   initialProfileId?: string;
+  demoMode?: boolean;
+  onRequireAuth?: () => void;
   onJobCompleted: (job: SecureJobSummary) => void;
   onReferencesChanged: () => void;
 }
 
 const PIPELINE_STAGES = [
-  { key: "queued", label: "Queued" },
-  { key: "loading_reference", label: "Load Reference" },
-  { key: "pose_extraction", label: "3D Pose Extraction" },
-  { key: "dtw_alignment", label: "DTW Alignment" },
-  { key: "biomechanics", label: "Biomechanics" },
-  { key: "coaching", label: "AI Coaching" },
-  { key: "rendering", label: "Video Render" },
-  { key: "finalized", label: "Complete" },
+  { key: "queued", label: "Queued", desc: "Scheduled on Celery broker" },
+  { key: "loading_reference", label: "Load Ref", desc: "Fetching cached 3D pose tensor" },
+  { key: "pose_extraction", label: "3D Pose", desc: "MediaPipe landmark tracking" },
+  { key: "dtw_alignment", label: "DTW Align", desc: "Elastic tempo synchronization" },
+  { key: "biomechanics", label: "Biomechanics", desc: "Calibrated 7-joint deviations" },
+  { key: "coaching", label: "Coaching", desc: "Grounded LLM cue generation" },
+  { key: "rendering", label: "Render MP4", desc: "FFmpeg + atempo audio mux" },
+  { key: "finalized", label: "Complete", desc: "Ready for cinema review" },
 ];
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export function PracticeStudioView({
   references,
   initialProfileId,
+  demoMode = false,
+  onRequireAuth,
   onJobCompleted,
   onReferencesChanged,
 }: PracticeStudioViewProps) {
   const [phase, setPhase] = useState<1 | 2 | 3>(initialProfileId ? 2 : 1);
 
-  // Phase 1: Reference selection / upload
   const [selectedProfileId, setSelectedProfileId] = useState<string>(initialProfileId || "");
   const [refFile, setRefFile] = useState<File | null>(null);
   const [refPreviewUrl, setRefPreviewUrl] = useState<string | null>(null);
+  const [refDuration, setRefDuration] = useState<number | null>(null);
+  const [refDragOver, setRefDragOver] = useState(false);
   const [dancerName, setDancerName] = useState("Instructor");
   const [genre, setGenre] = useState("kathak");
   const [refUploadPct, setRefUploadPct] = useState<number>(0);
   const [refBusy, setRefBusy] = useState(false);
 
-  // Phase 2: Student attempt (explicit Upload vs opt-in Record)
   const [attemptMode, setAttemptMode] = useState<"upload" | "record">("upload");
   const [studentFile, setStudentFile] = useState<File | Blob | null>(null);
   const [studentPreviewUrl, setStudentPreviewUrl] = useState<string | null>(null);
+  const [stuDuration, setStuDuration] = useState<number | null>(null);
+  const [stuDragOver, setStuDragOver] = useState(false);
   const [renderProfile, setRenderProfile] = useState<RenderProfile>("detailed_analysis");
   const [audioMode, setAudioMode] = useState<AudioMode>("auto");
   const [stuUploadPct, setStuUploadPct] = useState<number>(0);
   const [stuBusy, setStuBusy] = useState(false);
 
-  // Camera opt-in state (never opens on mount — fixes P2-22)
   const [cameraActive, setCameraActive] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
@@ -79,17 +91,23 @@ export function PracticeStudioView({
   const chunksRef = useRef<Blob[]>([]);
   const rafRef = useRef<number | null>(null);
 
-  // Real MediaPipe hook wired ONLY while camera is active
   const { isLoaded: mpLoaded, detectionResult, processVideoFrame } = useMediaPipe(cameraActive);
 
-  // Phase 3: Live SSE job tracking
   const [activeJob, setActiveJob] = useState<SecureJobSummary | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
 
-  // Use key={selectedProfileId} on parent StudioShell to reset phase/selection cleanly.
+  // Elapsed timer during active pipeline job
+  useEffect(() => {
+    if (!activeJob || ["completed", "failed", "cancelled"].includes(activeJob.status)) return;
+    const started = Date.now();
+    const id = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [activeJob]);
 
-  // Revoke ObjectURLs on change/unmount (fixes P2-23)
   useEffect(() => {
     return () => {
       if (refPreviewUrl) URL.revokeObjectURL(refPreviewUrl);
@@ -126,7 +144,6 @@ export function PracticeStudioView({
     setCameraActive(false);
   }, []);
 
-  // Cleanup camera & SSE subscription on unmount
   useEffect(() => {
     return () => {
       stopCamera();
@@ -134,7 +151,6 @@ export function PracticeStudioView({
     };
   }, [stopCamera]);
 
-  // Run MediaPipe framing loop while camera preview is live
   useEffect(() => {
     if (!cameraActive || !mpLoaded) return;
     let lastTs = -1;
@@ -157,6 +173,18 @@ export function PracticeStudioView({
       }
     };
   }, [cameraActive, mpLoaded, processVideoFrame]);
+
+  const selectRefFile = (f: File | null) => {
+    setRefFile(f);
+    setRefDuration(null);
+    setRefPreviewUrl(f ? URL.createObjectURL(f) : null);
+  };
+
+  const selectStudentFile = (f: File | Blob | null) => {
+    setStudentFile(f);
+    setStuDuration(null);
+    setStudentPreviewUrl(f ? URL.createObjectURL(f) : null);
+  };
 
   const startCamera = async () => {
     setError(null);
@@ -195,10 +223,7 @@ export function PracticeStudioView({
     };
     rec.onstop = () => {
       const blob = new Blob(chunksRef.current, { type: "video/webm" });
-      if (blob.size > 0) {
-        setStudentFile(blob);
-        setStudentPreviewUrl(URL.createObjectURL(blob));
-      }
+      if (blob.size > 0) selectStudentFile(blob);
       stopCamera();
     };
     rec.start(250);
@@ -214,6 +239,10 @@ export function PracticeStudioView({
 
   const handleUploadNewReference = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (demoMode) {
+      onRequireAuth?.();
+      return;
+    }
     if (!refFile) return;
     setError(null);
     setRefBusy(true);
@@ -249,6 +278,10 @@ export function PracticeStudioView({
   };
 
   const handleStartComparison = async () => {
+    if (demoMode) {
+      onRequireAuth?.();
+      return;
+    }
     if (!selectedProfileId || !studentFile) return;
     setError(null);
     setStuBusy(true);
@@ -289,11 +322,7 @@ export function PracticeStudioView({
 
   const handleCancelActive = async () => {
     if (!activeJob) return;
-    try {
-      await cancelJob(activeJob.job_id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Cancel failed.");
-    }
+    await cancelJob(activeJob.job_id).catch((err) => setError(String(err)));
   };
 
   const handleRetryActive = async () => {
@@ -310,16 +339,28 @@ export function PracticeStudioView({
     }
   };
 
-  return (
-    <div className="space-y-6">
-      <header className="pb-6 border-b border-[#E5E4DF]">
-        <p className="text-xs font-medium uppercase tracking-wider text-[#5A5E66] mb-1">
-          Unified 3-Phase Workflow
-        </p>
-        <h1 className="text-2xl font-semibold tracking-tight text-[#141619]">Practice Studio</h1>
+  const activeStageIndex = activeJob ? PIPELINE_STAGES.findIndex((s) => s.key === activeJob.stage) : -1;
 
-        {/* Clean editorial stepper */}
-        <ol className="flex flex-wrap items-center gap-3 mt-5" aria-label="Studio phases">
+  return (
+    <div className="space-y-6 animate-stage-in">
+      <header className="pb-6 border-b border-[#E5E4DF]">
+        <p className="font-mono text-[11px] uppercase tracking-wider text-[#5A5E66] mb-1">
+          3-Phase Practice Pipeline
+        </p>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <h1 className="text-3xl font-semibold tracking-[-0.025em] text-[#141619]">Practice Studio</h1>
+          {demoMode && (
+            <button
+              type="button"
+              onClick={onRequireAuth}
+              className="studio-btn-secondary px-3.5 py-1.5 text-xs text-[#B85038]"
+            >
+              Sign in to upload live videos
+            </button>
+          )}
+        </div>
+
+        <ol className="flex flex-wrap items-center gap-2.5 mt-5" aria-label="Studio phases">
           {[
             { n: 1 as const, label: "1. Reference" },
             { n: 2 as const, label: "2. Student Attempt" },
@@ -332,12 +373,12 @@ export function PracticeStudioView({
                 <button
                   type="button"
                   onClick={() => setPhase(step.n)}
-                  className={`px-3.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition-all ${
                     active
-                      ? "bg-[#141619] text-white border-[#141619]"
+                      ? "bg-[#141619] text-white"
                       : done
-                      ? "bg-[#E6F1F0] text-[#2D6A68] border-[#2D6A68]/30"
-                      : "bg-white text-[#5A5E66] border-[#E5E4DF]"
+                      ? "bg-[#E6F1F0] text-[#2D6A68]"
+                      : "bg-white text-[#5A5E66] shadow-[0_0_0_1px_rgba(20,22,25,0.08)]"
                   }`}
                 >
                   {step.label}
@@ -351,7 +392,7 @@ export function PracticeStudioView({
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-[#C53030]/30 bg-[#FBE9E9] px-4 py-3 text-xs text-[#C53030] flex items-center gap-2"
+          className="rounded-lg bg-[#FBE9E9] px-4 py-3 text-xs text-[#C53030] flex items-center gap-2"
         >
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
@@ -362,13 +403,13 @@ export function PracticeStudioView({
       {phase === 1 && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <section className="studio-card p-6 space-y-4">
-            <h2 className="text-sm font-semibold text-[#141619]">Pick Saved Reference</h2>
+            <h2 className="text-sm font-semibold text-[#141619]">Select Saved Reference</h2>
             {references.length === 0 ? (
               <p className="text-xs text-[#5A5E66]">
-                No saved references yet. Upload an instructor routine on the right.
+                No saved references yet. Upload an instructor video on the right.
               </p>
             ) : (
-              <ul className="space-y-2 max-h-80 overflow-y-auto">
+              <ul className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
                 {references.map((r) => {
                   const selected = selectedProfileId === r.profile_id;
                   return (
@@ -379,20 +420,22 @@ export function PracticeStudioView({
                           setSelectedProfileId(r.profile_id);
                           setPhase(2);
                         }}
-                        className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                        className={`w-full text-left p-3.5 rounded-xl border transition-all ${
                           selected
                             ? "border-[#B85038] bg-[#F7EBE7]"
                             : "border-[#E5E4DF] bg-white hover:bg-[#F7F6F3]"
                         }`}
                       >
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-medium text-[#141619]">{r.dancer_name}</span>
-                          <span className="font-mono text-xs tabular-nums text-[#5A5E66]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-medium text-[#141619] truncate">
+                            {r.dancer_name}
+                          </span>
+                          <span className="font-mono text-xs tabular-nums text-[#5A5E66] shrink-0">
                             {r.duration_sec.toFixed(1)}s
                           </span>
                         </div>
-                        <p className="text-xs text-[#5A5E66] mt-0.5 capitalize">
-                          {r.genre} · {r.segments_count} segments
+                        <p className="text-xs text-[#5A5E66] mt-0.5 capitalize font-mono">
+                          {r.genre.replaceAll("_", " ")} · {r.segments_count} phrases
                         </p>
                       </button>
                     </li>
@@ -407,14 +450,14 @@ export function PracticeStudioView({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label htmlFor="ref-dancer" className="block text-xs font-medium text-[#141619] mb-1">
-                  Instructor name
+                  Routine / Instructor
                 </label>
                 <input
                   id="ref-dancer"
                   type="text"
                   value={dancerName}
                   onChange={(e) => setDancerName(e.target.value)}
-                  className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619]"
+                  className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619] focus:border-[#B85038] focus:outline-none"
                 />
               </div>
               <div>
@@ -425,7 +468,7 @@ export function PracticeStudioView({
                   id="ref-genre"
                   value={genre}
                   onChange={(e) => setGenre(e.target.value)}
-                  className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619]"
+                  className="w-full rounded-lg border border-[#E5E4DF] bg-white px-3 py-2 text-sm text-[#141619] focus:border-[#B85038] focus:outline-none"
                 >
                   <option value="kathak">Kathak</option>
                   <option value="indian_classical">Indian Classical / Bharatanatyam</option>
@@ -438,49 +481,69 @@ export function PracticeStudioView({
 
             <label
               htmlFor="ref-file"
-              className="block rounded-lg border border-dashed border-[#D0CEC7] bg-[#F7F6F3] p-6 text-center cursor-pointer hover:border-[#B85038] transition-colors"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setRefDragOver(true);
+              }}
+              onDragLeave={() => setRefDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setRefDragOver(false);
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) selectRefFile(dropped);
+              }}
+              className={`block rounded-xl border-2 border-dashed p-6 text-center cursor-pointer transition-all ${
+                refDragOver
+                  ? "border-[#B85038] bg-[#F7EBE7]/60"
+                  : "border-[#D0CEC7] bg-[#F7F6F3] hover:border-[#B85038]"
+              }`}
             >
               <Upload className="w-5 h-5 text-[#5A5E66] mx-auto mb-2" />
               <p className="text-xs font-medium text-[#141619]">
-                {refFile ? refFile.name : "Choose instructor video (.mp4, .mov, .webm)"}
+                {refFile ? refFile.name : "Drag & drop instructor video, or click to browse"}
               </p>
-              <p className="text-[11px] text-[#5A5E66] mt-1">
-                Direct presigned upload · max 30s recommended
+              <p className="text-[11px] text-[#5A5E66] mt-1 font-mono">
+                Direct S3 PUT · MP4, MOV, WebM · max 30s
               </p>
               <input
                 id="ref-file"
                 type="file"
                 accept="video/*"
                 className="sr-only"
-                onChange={(e) => {
-                  const f = e.target.files?.[0] || null;
-                  setRefFile(f);
-                  if (f) setRefPreviewUrl(URL.createObjectURL(f));
-                  else setRefPreviewUrl(null);
-                }}
+                onChange={(e) => selectRefFile(e.target.files?.[0] || null)}
               />
             </label>
 
-            {refPreviewUrl && (
-              <video
-                src={refPreviewUrl}
-                controls
-                muted
-                className="w-full max-h-44 rounded-lg bg-[#0E1013] object-contain"
-              />
+            {refPreviewUrl && refFile && (
+              <div className="rounded-xl overflow-hidden bg-[#0E1013] border border-[#262A31]">
+                <video
+                  src={refPreviewUrl}
+                  controls
+                  muted
+                  onLoadedMetadata={(e) => setRefDuration(e.currentTarget.duration)}
+                  className="w-full max-h-48 object-contain"
+                />
+                <div className="px-3 py-2 bg-[#14171C] flex items-center justify-between text-[11px] font-mono text-[#9CA3AF]">
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <FileVideo className="w-3.5 h-3.5 text-[#5EEAD4]" />
+                    {refFile.type || "video/mp4"}
+                  </span>
+                  <span className="tabular-nums shrink-0">
+                    {formatBytes(refFile.size)}
+                    {refDuration ? ` · ${refDuration.toFixed(1)}s` : ""}
+                  </span>
+                </div>
+              </div>
             )}
 
             {refBusy && (
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <div className="flex justify-between text-xs font-mono text-[#5A5E66]">
-                  <span>Uploading reference...</span>
+                  <span>Uploading to private S3...</span>
                   <span className="tabular-nums">{refUploadPct}%</span>
                 </div>
                 <div className="h-1.5 rounded-full bg-[#E5E4DF] overflow-hidden">
-                  <div
-                    className="h-full bg-[#B85038] transition-all"
-                    style={{ width: `${refUploadPct}%` }}
-                  />
+                  <div className="h-full bg-[#B85038] transition-all" style={{ width: `${refUploadPct}%` }} />
                 </div>
               </div>
             )}
@@ -500,17 +563,17 @@ export function PracticeStudioView({
       {phase === 2 && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 studio-card p-6 space-y-5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-[#141619]">Student Attempt</h2>
-              <div className="inline-flex rounded-lg border border-[#E5E4DF] p-0.5 bg-[#F7F6F3]">
+              <div className="inline-flex rounded-lg bg-[#F1F0EB] p-0.5">
                 <button
                   type="button"
                   onClick={() => {
                     stopCamera();
                     setAttemptMode("upload");
                   }}
-                  className={`px-3 py-1 rounded-md text-xs font-medium ${
-                    attemptMode === "upload" ? "bg-white text-[#141619]" : "text-[#5A5E66]"
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
+                    attemptMode === "upload" ? "bg-white text-[#141619] shadow-sm" : "text-[#5A5E66]"
                   }`}
                 >
                   Upload Video
@@ -518,8 +581,8 @@ export function PracticeStudioView({
                 <button
                   type="button"
                   onClick={() => setAttemptMode("record")}
-                  className={`px-3 py-1 rounded-md text-xs font-medium ${
-                    attemptMode === "record" ? "bg-white text-[#141619]" : "text-[#5A5E66]"
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors ${
+                    attemptMode === "record" ? "bg-white text-[#141619] shadow-sm" : "text-[#5A5E66]"
                   }`}
                 >
                   Record Live
@@ -530,7 +593,22 @@ export function PracticeStudioView({
             {attemptMode === "upload" ? (
               <label
                 htmlFor="stu-file"
-                className="block rounded-lg border border-dashed border-[#D0CEC7] bg-[#F7F6F3] p-8 text-center cursor-pointer hover:border-[#B85038] transition-colors"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setStuDragOver(true);
+                }}
+                onDragLeave={() => setStuDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setStuDragOver(false);
+                  const dropped = e.dataTransfer.files?.[0];
+                  if (dropped) selectStudentFile(dropped);
+                }}
+                className={`block rounded-xl border-2 border-dashed p-10 text-center cursor-pointer transition-all ${
+                  stuDragOver
+                    ? "border-[#B85038] bg-[#F7EBE7]/60"
+                    : "border-[#D0CEC7] bg-[#F7F6F3] hover:border-[#B85038]"
+                }`}
               >
                 <Upload className="w-6 h-6 text-[#5A5E66] mx-auto mb-2" />
                 <p className="text-sm font-medium text-[#141619]">
@@ -538,9 +616,9 @@ export function PracticeStudioView({
                     ? studentFile.name
                     : studentFile
                     ? "Recorded take ready"
-                    : "Select your practice video"}
+                    : "Drag & drop your practice take, or click to browse"}
                 </p>
-                <p className="text-xs text-[#5A5E66] mt-1">
+                <p className="text-xs text-[#5A5E66] mt-1 font-mono">
                   MP4, MOV, or WebM · original extension preserved
                 </p>
                 <input
@@ -548,17 +626,12 @@ export function PracticeStudioView({
                   type="file"
                   accept="video/*"
                   className="sr-only"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0] || null;
-                    setStudentFile(f);
-                    if (f) setStudentPreviewUrl(URL.createObjectURL(f));
-                    else setStudentPreviewUrl(null);
-                  }}
+                  onChange={(e) => selectStudentFile(e.target.files?.[0] || null)}
                 />
               </label>
             ) : (
               <div className="space-y-3">
-                <div className="relative rounded-lg bg-[#0E1013] aspect-video overflow-hidden flex items-center justify-center">
+                <div className="relative rounded-xl bg-[#0E1013] aspect-video overflow-hidden flex items-center justify-center border border-[#262A31]">
                   {cameraActive ? (
                     <>
                       <video
@@ -569,9 +642,7 @@ export function PracticeStudioView({
                       />
                       <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 bg-[#0E1013]/85 border border-[#262A31] rounded-md px-3 py-2 text-xs text-white">
                         <span className="truncate">
-                          {mpLoaded
-                            ? detectionResult.framingMessage
-                            : "Loading MediaPipe framing guide..."}
+                          {mpLoaded ? detectionResult.framingMessage : "Loading MediaPipe framing guide..."}
                         </span>
                         <span
                           className={`font-mono text-[11px] px-2 py-0.5 rounded shrink-0 ${
@@ -588,7 +659,7 @@ export function PracticeStudioView({
                     <div className="text-center p-6">
                       <Camera className="w-7 h-7 text-[#9CA3AF] mx-auto mb-2" />
                       <p className="text-xs text-[#9CA3AF] mb-4">
-                        Camera stays off until you click Start Camera.
+                        Camera stays off until you explicitly click Start Camera.
                       </p>
                       <button
                         type="button"
@@ -634,12 +705,25 @@ export function PracticeStudioView({
               </div>
             )}
 
-            {studentPreviewUrl && (
-              <video
-                src={studentPreviewUrl}
-                controls
-                className="w-full max-h-56 rounded-lg bg-[#0E1013] object-contain"
-              />
+            {studentPreviewUrl && studentFile && (
+              <div className="rounded-xl overflow-hidden bg-[#0E1013] border border-[#262A31]">
+                <video
+                  src={studentPreviewUrl}
+                  controls
+                  onLoadedMetadata={(e) => setStuDuration(e.currentTarget.duration)}
+                  className="w-full max-h-60 object-contain"
+                />
+                <div className="px-3.5 py-2 bg-[#14171C] flex items-center justify-between text-[11px] font-mono text-[#9CA3AF]">
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <FileVideo className="w-3.5 h-3.5 text-[#5EEAD4]" />
+                    {studentFile.type || "video/mp4"}
+                  </span>
+                  <span className="tabular-nums shrink-0">
+                    {formatBytes(studentFile.size)}
+                    {stuDuration ? ` · ${stuDuration.toFixed(1)}s` : ""}
+                  </span>
+                </div>
+              </div>
             )}
           </div>
 
@@ -699,16 +783,13 @@ export function PracticeStudioView({
             </div>
 
             {stuBusy && (
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <div className="flex justify-between text-xs font-mono text-[#5A5E66]">
                   <span>Uploading take...</span>
                   <span className="tabular-nums">{stuUploadPct}%</span>
                 </div>
                 <div className="h-1.5 rounded-full bg-[#E5E4DF] overflow-hidden">
-                  <div
-                    className="h-full bg-[#B85038] transition-all"
-                    style={{ width: `${stuUploadPct}%` }}
-                  />
+                  <div className="h-full bg-[#B85038] transition-all" style={{ width: `${stuUploadPct}%` }} />
                 </div>
               </div>
             )}
@@ -725,21 +806,28 @@ export function PracticeStudioView({
         </div>
       )}
 
-      {/* Phase 3: Live Pipeline Tracker (SSE) */}
+      {/* Phase 3: Upgraded SSE Horizontal Pipeline Stepper */}
       {phase === 3 && (
-        <section className="studio-card p-6 space-y-6">
+        <section className="studio-card p-6 sm:p-8 space-y-6">
           {!activeJob ? (
-            <div className="text-center py-8">
-              <p className="text-sm text-[#5A5E66]">
-                Submit a reference upload or student comparison to track live progress here.
+            <div className="text-center py-10 space-y-2">
+              <p className="text-sm font-medium text-[#141619]">No active pipeline job</p>
+              <p className="text-xs text-[#5A5E66]">
+                Submit a reference upload or student comparison to stream live SSE progress here.
               </p>
             </div>
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <p className="font-mono text-xs text-[#5A5E66]">{activeJob.job_id}</p>
-                  <h2 className="text-lg font-semibold text-[#141619] capitalize mt-0.5">
+                  <div className="flex items-center gap-2.5 font-mono text-xs text-[#5A5E66]">
+                    <span>{activeJob.job_id}</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5" />
+                      {elapsedSec}s elapsed
+                    </span>
+                  </div>
+                  <h2 className="text-xl font-semibold text-[#141619] capitalize mt-1">
                     {activeJob.status} — {activeJob.stage.replaceAll("_", " ")}
                   </h2>
                 </div>
@@ -768,8 +856,8 @@ export function PracticeStudioView({
 
               <div className="space-y-1.5">
                 <div className="flex justify-between text-xs font-mono text-[#5A5E66]">
-                  <span>Pipeline progress (SSE)</span>
-                  <span className="tabular-nums">{activeJob.pct}%</span>
+                  <span>Redis Pub/Sub SSE progress</span>
+                  <span className="tabular-nums font-semibold text-[#141619]">{activeJob.pct}%</span>
                 </div>
                 <div className="h-2 rounded-full bg-[#E5E4DF] overflow-hidden">
                   <div
@@ -785,37 +873,42 @@ export function PracticeStudioView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {PIPELINE_STAGES.map((st, idx) => {
-                  const activeIdx = PIPELINE_STAGES.findIndex((s) => s.key === activeJob.stage);
-                  const reached = activeJob.status === "completed" || idx < activeIdx;
-                  const current = idx === activeIdx && activeJob.status === "processing";
+                  const reached = activeJob.status === "completed" || (activeStageIndex >= 0 && idx < activeStageIndex);
+                  const current = idx === activeStageIndex && activeJob.status === "processing";
                   return (
                     <div
                       key={st.key}
-                      className={`px-3 py-2 rounded-lg border text-xs flex items-center gap-2 ${
+                      className={`p-3.5 rounded-xl border transition-all ${
                         reached
-                          ? "bg-[#E6F1F0] border-[#2D6A68]/30 text-[#2D6A68]"
+                          ? "bg-[#E6F1F0]/60 border-[#2D6A68]/30"
                           : current
-                          ? "bg-[#F7EBE7] border-[#B85038]/40 text-[#B85038] font-medium"
-                          : "bg-[#F7F6F3] border-[#E5E4DF] text-[#5A5E66]"
+                          ? "bg-[#F7EBE7] border-[#B85038]/50"
+                          : "bg-[#F7F6F3] border-[#E5E4DF]"
                       }`}
                     >
-                      {reached ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      ) : current ? (
-                        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
-                      ) : (
-                        <span className="w-2 h-2 rounded-full bg-[#D0CEC7] shrink-0" />
-                      )}
-                      <span className="truncate">{st.label}</span>
+                      <div className="flex items-center gap-2 text-xs font-medium text-[#141619]">
+                        {reached ? (
+                          <CheckCircle2 className="w-4 h-4 text-[#2D6A68] shrink-0" />
+                        ) : current ? (
+                          <span className="relative flex h-3 w-3 shrink-0">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#B85038] opacity-75" />
+                            <span className="relative inline-flex rounded-full h-3 w-3 bg-[#B85038]" />
+                          </span>
+                        ) : (
+                          <span className="w-2.5 h-2.5 rounded-full bg-[#D0CEC7] shrink-0" />
+                        )}
+                        <span className="truncate">{st.label}</span>
+                      </div>
+                      <p className="text-[11px] text-[#5A5E66] mt-1 pl-6">{st.desc}</p>
                     </div>
                   );
                 })}
               </div>
 
               {activeJob.error_message && (
-                <div className="rounded-lg bg-[#FBE9E9] border border-[#C53030]/30 p-3 text-xs text-[#C53030]">
+                <div className="rounded-lg bg-[#FBE9E9] p-3.5 text-xs text-[#C53030]">
                   {activeJob.error_message}
                 </div>
               )}
