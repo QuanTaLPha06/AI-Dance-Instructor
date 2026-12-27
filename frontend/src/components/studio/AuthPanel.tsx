@@ -49,6 +49,11 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
   const [googleReady, setGoogleReady] = useState(false);
   const [showGoogleHint, setShowGoogleHint] = useState(false);
   const googleBtnRef = useRef<HTMLDivElement | null>(null);
+  const onAuthRef = useRef(onAuthenticated);
+
+  useEffect(() => {
+    onAuthRef.current = onAuthenticated;
+  }, [onAuthenticated]);
 
   useEffect(() => {
     let active = true;
@@ -76,7 +81,7 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
           setLoading(true);
           try {
             const session = await googleLoginUser(res.credential);
-            onAuthenticated(session.user);
+            onAuthRef.current(session.user);
           } catch (err) {
             setError(err instanceof Error ? err.message : "Google Sign-In failed.");
           } finally {
@@ -116,7 +121,7 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [googleClientId, onAuthenticated]);
+  }, [googleClientId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -263,7 +268,8 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
             {/* Google Identity Services Sign-In */}
             <div className="mb-4 space-y-2">
               {googleClientId ? (
-                <div className="flex justify-center min-h-[42px]" ref={googleBtnRef}>
+                <div className="flex flex-col items-center justify-center min-h-[42px]">
+                  <div ref={googleBtnRef} className={googleReady ? "flex justify-center" : "sr-only"} />
                   {!googleReady && (
                     <span className="text-xs text-[#5A5E66] py-2">Loading Google Sign-In...</span>
                   )}
