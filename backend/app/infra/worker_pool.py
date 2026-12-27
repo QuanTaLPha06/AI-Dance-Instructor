@@ -293,6 +293,8 @@ class HardenedPipelineCoordinator:
         audio_mode: AudioMode = AudioMode.AUTO,
         idempotency_key: Optional[str] = None,
         song_name: Optional[str] = None,
+        song_start_s: Optional[float] = None,
+        song_end_s: Optional[float] = None,
         render_mode: str = "side_by_side",
     ) -> Dict[str, Any]:
         if idempotency_key:
@@ -322,6 +324,8 @@ class HardenedPipelineCoordinator:
             "audio_mode": am_val,
             "render_mode": rm_val,
             "song_name": resolved_song,
+            "song_start_s": song_start_s,
+            "song_end_s": song_end_s,
             "routine_key": routine_key,
             "take_number": take_number,
             "previous_job_id": previous_job_id,
@@ -334,6 +338,8 @@ class HardenedPipelineCoordinator:
             idempotency_key=idempotency_key,
             input_payload=payload,
             song_name=resolved_song,
+            song_start_s=song_start_s,
+            song_end_s=song_end_s,
             routine_key=routine_key,
             take_number=take_number,
             previous_job_id=previous_job_id,
@@ -592,11 +598,21 @@ class HardenedPipelineCoordinator:
         stu_probe = pre.probe_and_validate(stu_local_path)
         stu_plan = pre.compute_sampling_plan(stu_probe)
         with tempfile.TemporaryDirectory() as tmpdir_audio:
-            from app.pipeline.beat_tracker import extract_musical_beats
+            from app.pipeline.beat_tracker import (
+                build_synthetic_beat_grid,
+                extract_beats_with_confidence,
+            )
 
             wav_p = Path(tmpdir_audio) / "stu_audio.wav"
             extracted_wav = pre.extract_audio_wav(stu_local_path, stu_probe, wav_p)
-            stu_beats = extract_musical_beats(extracted_wav) if extracted_wav else np.array([], dtype=np.float32)
+            beat_info = extract_beats_with_confidence(str(extracted_wav) if extracted_wav else None)
+            needs_song_timestamp = bool(beat_info["needs_song_timestamp"])
+            song_start_s = payload.get("song_start_s")
+            song_end_s = payload.get("song_end_s")
+            if needs_song_timestamp and song_start_s is not None and song_end_s is not None and float(song_end_s) > float(song_start_s):
+                stu_beats = build_synthetic_beat_grid(float(song_start_s), float(song_end_s))
+            else:
+                stu_beats = beat_info["beats"]
             stu_seq = PoseSequenceExtractor().extract_from_stream(
                 pre.stream_normalized_frames(stu_local_path, stu_probe, stu_plan)
             )
@@ -648,48 +664,80 @@ class HardenedPipelineCoordinator:
             previous_take_summary=prev_summary,
         )
 
-        # Optional honest Qwen keyframe previews on top 2-3 worst (Red/Orange) frames
+        # Parallel closed-loop Qwen keyframe correction + MediaPipe verify on top 4-6 Red/Orange beats
+        verified_keyframes: list[Dict[str, Any]] = []
         if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("HF_TOKEN"):
             from app.pipeline.qwen_pose_corrector import generate_honest_keyframe_fix
             import cv2
 
-            worst = [c for c in fb_report.immediate_corrections if c.angular_deviation >= 15.0][:3]
+            worst = [c for c in fb_report.immediate_corrections if c.angular_deviation >= 15.0][:6]
+            extracted_frames: list[tuple[int, Any, Any]] = []
             if worst:
                 cap = cv2.VideoCapture(str(stu_local_path))
                 try:
                     for idx_q, item in enumerate(worst):
                         cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(item.timestamp) * 1000.0))
                         ok_f, frame_bgr = cap.read()
-                        if not ok_f or frame_bgr is None:
+                        if ok_f and frame_bgr is not None:
+                            extracted_frames.append((idx_q, item, frame_bgr.copy()))
+                        else:
+                            item.qwen_preview_status = "unavailable"
+                finally:
+                    cap.release()
+
+            if extracted_frames:
+                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="aidance-qwen") as q_pool:
+                    futs = [
+                        (
+                            idx_q,
+                            item,
+                            frame_bgr,
+                            q_pool.submit(
+                                generate_honest_keyframe_fix,
+                                student_frame_bgr=frame_bgr,
+                                joint_name=item.joint_name,
+                                student_angle=item.student_angle,
+                                target_angle=item.reference_angle,
+                                deviation_deg=item.angular_deviation,
+                            ),
+                        )
+                        for idx_q, item, frame_bgr in extracted_frames
+                    ]
+                    for idx_q, item, frame_bgr, fut in futs:
+                        try:
+                            q_res = fut.result(timeout=45.0)
+                        except Exception:
                             item.qwen_preview_status = "unavailable"
                             continue
-                        q_res = generate_honest_keyframe_fix(
-                            student_frame_bgr=frame_bgr,
-                            joint_name=item.joint_name,
-                            student_angle=item.student_angle,
-                            target_angle=item.reference_angle,
-                            deviation_deg=item.angular_deviation,
-                        )
                         item.qwen_preview_status = q_res["qwen_preview_status"]
                         item.qwen_verified_delta_deg = q_res.get("verified_delta_deg")
                         if q_res.get("original_png_bytes"):
-                            ok_key = self.storage.put_bytes(
+                            item.qwen_original_url = self.storage.put_bytes(
                                 q_res["original_png_bytes"],
                                 owner_id=owner_id,
                                 category="reports",
                                 filename=f"{job_id}_qwen_{idx_q}_orig.png",
                             )
-                            item.qwen_original_url = ok_key
                         if q_res.get("corrected_png_bytes"):
-                            ck_key = self.storage.put_bytes(
+                            item.qwen_preview_url = self.storage.put_bytes(
                                 q_res["corrected_png_bytes"],
                                 owner_id=owner_id,
                                 category="reports",
                                 filename=f"{job_id}_qwen_{idx_q}_fixed.png",
                             )
-                            item.qwen_preview_url = ck_key
-                finally:
-                    cap.release()
+                        if q_res.get("verified") and q_res.get("corrected_bgr") is not None:
+                            verified_keyframes.append(
+                                {
+                                    "timestamp": float(item.timestamp),
+                                    "joint_name": item.joint_name,
+                                    "student_angle": float(item.student_angle),
+                                    "target_angle": float(item.reference_angle),
+                                    "verified_angle_deg": float(q_res["verified_angle_deg"]),
+                                    "brief": item.suggested_correction,
+                                    "original_bgr": frame_bgr,
+                                    "corrected_bgr": q_res["corrected_bgr"],
+                                }
+                            )
         else:
             for item in fb_report.immediate_corrections:
                 if item.angular_deviation >= 15.0:
@@ -704,6 +752,12 @@ class HardenedPipelineCoordinator:
         result_payload = {
             "comparison": comp_report.model_dump(),
             "feedback": fb_report.model_dump(),
+            "beat_extraction": {
+                "confidence": beat_info.get("confidence", 0.0),
+                "tempo_bpm": beat_info.get("tempo_bpm"),
+                "needs_song_timestamp": needs_song_timestamp,
+                "reason": beat_info.get("reason"),
+            },
         }
         res_key = self.storage.put_bytes(
             json.dumps(result_payload).encode("utf-8"),
@@ -752,6 +806,7 @@ class HardenedPipelineCoordinator:
                                 song_name=song_name,
                             ),
                             cancel_event=cancel_evt,
+                            verified_keyframes=[dict(k) for k in verified_keyframes] if verified_keyframes else None,
                         )
                         render_res = fut.result(timeout=self.settings.job_timeout_sec)
                         video_key = self.storage.put_file(
@@ -785,6 +840,7 @@ class HardenedPipelineCoordinator:
                                 song_name=song_name,
                             ),
                             cancel_event=cancel_evt,
+                            verified_keyframes=[dict(k) for k in verified_keyframes] if verified_keyframes else None,
                         )
                         ov_res = fut_ov.result(timeout=self.settings.job_timeout_sec)
                         overlap_video_key = self.storage.put_file(

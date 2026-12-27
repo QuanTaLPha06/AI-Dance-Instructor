@@ -69,6 +69,8 @@ class CreateComparisonRequest(BaseModel):
     profile_id: str
     student_video_object_key: str
     song_name: Optional[str] = Field(None, max_length=140)
+    song_start_s: Optional[float] = Field(None, ge=0.0, le=3600.0)
+    song_end_s: Optional[float] = Field(None, ge=0.0, le=3600.0)
     render_video: bool = True
     render_profile: RenderProfile = RenderProfile.DETAILED_ANALYSIS
     render_mode: str = Field("side_by_side", pattern="^(side_by_side|overlap|both)$")
@@ -101,6 +103,8 @@ def _format_job_response(
         "job_id": job["job_id"],
         "profile_id": job["profile_id"],
         "song_name": job.get("song_name"),
+        "song_start_s": job.get("song_start_s"),
+        "song_end_s": job.get("song_end_s"),
         "routine_key": job.get("routine_key"),
         "take_number": int(job.get("take_number") or 1),
         "previous_job_id": job.get("previous_job_id"),
@@ -337,6 +341,8 @@ def secure_create_comparison_async(
         audio_mode=payload.audio_mode,
         idempotency_key=idempotency_key,
         song_name=payload.song_name,
+        song_start_s=payload.song_start_s,
+        song_end_s=payload.song_end_s,
         render_mode=payload.render_mode,
     )
     return _format_job_response(job, coord, current_user.user_id)
@@ -347,6 +353,8 @@ async def secure_submit_comparison(
     profile_id: str = Form(...),
     video: UploadFile = File(...),
     song_name: Optional[str] = Form(None),
+    song_start_s: Optional[float] = Form(None),
+    song_end_s: Optional[float] = Form(None),
     render_video: bool = Form(True),
     render_profile: RenderProfile = Form(RenderProfile.DETAILED_ANALYSIS),
     render_mode: str = Form("side_by_side"),
@@ -398,6 +406,8 @@ async def secure_submit_comparison(
         audio_mode=audio_mode,
         idempotency_key=idempotency_key,
         song_name=song_name,
+        song_start_s=song_start_s,
+        song_end_s=song_end_s,
         render_mode=render_mode,
     )
     return {
@@ -406,6 +416,8 @@ async def secure_submit_comparison(
         "stage": job["stage"],
         "idempotency_key": job.get("idempotency_key"),
         "song_name": job.get("song_name"),
+        "song_start_s": job.get("song_start_s"),
+        "song_end_s": job.get("song_end_s"),
         "routine_key": job.get("routine_key"),
         "take_number": int(job.get("take_number") or 1),
         "previous_job_id": job.get("previous_job_id"),
@@ -516,6 +528,8 @@ def secure_get_comparison_media(
     return {
         "job_id": job_id,
         "song_name": job.get("song_name"),
+        "song_start_s": job.get("song_start_s"),
+        "song_end_s": job.get("song_end_s"),
         "routine_key": job.get("routine_key"),
         "take_number": int(job.get("take_number") or 1),
         "previous_job_id": job.get("previous_job_id"),

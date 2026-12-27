@@ -1201,6 +1201,30 @@ class QwenPoseCorrectorEngine:
         return combined
 
 
+def evaluate_closed_loop_acceptance(
+    original_angle_deg: float,
+    verified_angle_deg: Optional[float],
+    target_angle_deg: float,
+    min_error_reduction_ratio: float = 0.40,
+    max_final_error_deg: float = 10.0,
+) -> Tuple[bool, Optional[float]]:
+    """
+    Closed-loop verification gate: accepts a Qwen-generated pose image ONLY when
+    MediaPipe measures a real angle that either reduced error by >= 40% OR landed
+    within <= 10° of the choreographer's target angle.
+    """
+    if verified_angle_deg is None:
+        return False, None
+    orig_err = abs(float(original_angle_deg) - float(target_angle_deg))
+    new_err = abs(float(verified_angle_deg) - float(target_angle_deg))
+    delta = round(orig_err - new_err, 1)
+    if new_err <= max_final_error_deg:
+        return True, delta
+    if orig_err > 1e-3 and (delta / orig_err) >= min_error_reduction_ratio:
+        return True, delta
+    return False, delta
+
+
 def generate_honest_keyframe_fix(
     student_frame_bgr: np.ndarray,
     joint_name: str,
@@ -1209,57 +1233,70 @@ def generate_honest_keyframe_fix(
     deviation_deg: float,
     hf_token: Optional[str] = None,
     model_id: str = "Qwen/Qwen-Image-Edit-2511",
+    max_attempts: int = 2,
 ) -> Dict[str, Any]:
     """
-    Runs Qwen image-to-image on a single worst keyframe when a real HF_TOKEN (or local GPU)
-    is available, then re-runs MediaPipe on the output to compute a genuinely verified
-    angle delta. NEVER fabricates scores or placeholder overlays — gracefully returns
-    `qwen_preview_status: "unavailable"` when inference is unavailable or unverified.
+    Closed-loop Qwen Image-to-Image pose correction + mandatory MediaPipe verification:
+    - Generates a corrected frame with an explicit angular instruction.
+    - Re-runs MediaPipe on the output to measure `verified_angle_deg`.
+    - Accepts ONLY if error decreased by >= 40% or landed within <= 10° of target.
+    - Retries once with a tighter surgical prompt if attempt 1 fails the gate.
+    - NEVER fabricates scores; gracefully returns `qwen_preview_status: "unavailable"`.
     """
     token = (hf_token or os.getenv("HF_TOKEN") or "").strip()
     if not token or not HAS_HF_HUB:
         return {
             "qwen_preview_status": "unavailable",
+            "verified": False,
             "reason": "hf_token_unset",
+            "attempts": 0,
             "original_png_bytes": None,
             "corrected_png_bytes": None,
+            "original_angle_deg": round(float(student_angle), 1),
+            "verified_angle_deg": None,
+            "target_angle_deg": round(float(target_angle), 1),
             "verified_delta_deg": None,
         }
 
-    try:
-        rgb = cv2.cvtColor(student_frame_bgr, cv2.COLOR_BGR2RGB)
-        orig_pil = Image.fromarray(rgb)
-        orig_buf = io.BytesIO()
-        orig_pil.save(orig_buf, format="PNG")
-        orig_bytes = orig_buf.getvalue()
+    orig_buf = io.BytesIO()
+    Image.fromarray(cv2.cvtColor(student_frame_bgr, cv2.COLOR_BGR2RGB)).save(orig_buf, format="PNG")
+    orig_bytes = orig_buf.getvalue()
+    human_joint = joint_name.replace("_", " ")
 
-        human_joint = joint_name.replace("_", " ")
-        prompt = (
-            f"Adjust the dancer's {human_joint} from {student_angle:.0f} degrees to {target_angle:.0f} degrees "
+    prompts = [
+        (
+            f"Move the dancer's {human_joint} from {student_angle:.0f} degrees to {target_angle:.0f} degrees "
             "to match the clean target choreography pose. Keep the dancer's face, body, clothing, camera angle, "
             "lighting, and studio background completely identical."
-        )
-        client = InferenceClient(token=token)
-        corrected_pil = client.image_to_image(orig_bytes, prompt=prompt, model=model_id)
-        if not isinstance(corrected_pil, Image.Image):
-            return {
-                "qwen_preview_status": "unavailable",
-                "reason": "invalid_model_output",
-                "original_png_bytes": orig_bytes,
-                "corrected_png_bytes": None,
-                "verified_delta_deg": None,
-            }
+        ),
+        (
+            f"Precise anatomical edit: adjust ONLY the dancer's {human_joint} strictly to {target_angle:.0f} degrees "
+            f"(currently {student_angle:.0f} degrees, {abs(target_angle - student_angle):.0f} degrees off). "
+            "Preserve identity, outfit, framing, floor, and background identically with zero camera movement."
+        ),
+    ]
 
-        corr_buf = io.BytesIO()
-        corrected_pil.save(corr_buf, format="PNG")
-        corr_bytes = corr_buf.getvalue()
+    client = InferenceClient(token=token)
+    tracker = YoloMediaPipePoseTracker()
+    last_reason = "pose_reverification_failed"
+    last_verified_angle: Optional[float] = None
+    last_delta: Optional[float] = None
 
-        # Re-verify angle delta honestly using MediaPipe on the generated frame
-        verified_delta: Optional[float] = None
-        corr_bgr = cv2.cvtColor(np.array(corrected_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
-        tracker = YoloMediaPipePoseTracker()
-        try:
+    try:
+        attempts = max(1, min(2, int(max_attempts)))
+        for idx in range(attempts):
+            try:
+                corrected_pil = client.image_to_image(orig_bytes, prompt=prompts[idx], model=model_id)
+            except Exception as exc:
+                last_reason = f"qwen_error:{type(exc).__name__}"
+                continue
+            if not isinstance(corrected_pil, Image.Image):
+                last_reason = "invalid_model_output"
+                continue
+
+            corr_bgr = cv2.cvtColor(np.array(corrected_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
             pose_res = tracker.process_image(corr_bgr)
+            measured_angle: Optional[float] = None
             if pose_res.get("landmarks_detected") and pose_res.get("mp_landmarks_3d") is not None:
                 re_analysis = KinematicDeviationAnalyzer.analyze_pose(
                     current_lms_3d=pose_res["mp_landmarks_3d"],
@@ -1268,23 +1305,44 @@ def generate_honest_keyframe_fix(
                 )
                 cur_angles = re_analysis.get("current_angles") or {}
                 if joint_name in cur_angles:
-                    new_err = abs(float(cur_angles[joint_name]) - float(target_angle))
-                    verified_delta = round(float(deviation_deg) - new_err, 1)
-        finally:
-            tracker.close()
+                    measured_angle = round(float(cur_angles[joint_name]), 1)
 
-        return {
-            "qwen_preview_status": "verified" if verified_delta is not None else "unavailable",
-            "reason": None if verified_delta is not None else "pose_reverification_failed",
-            "original_png_bytes": orig_bytes,
-            "corrected_png_bytes": corr_bytes,
-            "verified_delta_deg": verified_delta,
-        }
-    except Exception as exc:
-        return {
-            "qwen_preview_status": "unavailable",
-            "reason": f"qwen_error:{type(exc).__name__}",
-            "original_png_bytes": None,
-            "corrected_png_bytes": None,
-            "verified_delta_deg": None,
-        }
+            accepted, delta = evaluate_closed_loop_acceptance(
+                original_angle_deg=student_angle,
+                verified_angle_deg=measured_angle,
+                target_angle_deg=target_angle,
+            )
+            last_verified_angle = measured_angle
+            last_delta = delta
+            if accepted:
+                corr_buf = io.BytesIO()
+                corrected_pil.save(corr_buf, format="PNG")
+                return {
+                    "qwen_preview_status": "verified",
+                    "verified": True,
+                    "reason": None,
+                    "attempts": idx + 1,
+                    "original_png_bytes": orig_bytes,
+                    "corrected_png_bytes": corr_buf.getvalue(),
+                    "corrected_bgr": corr_bgr,
+                    "original_angle_deg": round(float(student_angle), 1),
+                    "verified_angle_deg": measured_angle,
+                    "target_angle_deg": round(float(target_angle), 1),
+                    "verified_delta_deg": delta,
+                }
+            last_reason = "gate_rejected_insufficient_correction"
+    finally:
+        tracker.close()
+
+    return {
+        "qwen_preview_status": "unavailable",
+        "verified": False,
+        "reason": last_reason,
+        "attempts": min(2, int(max_attempts)),
+        "original_png_bytes": orig_bytes,
+        "corrected_png_bytes": None,
+        "original_angle_deg": round(float(student_angle), 1),
+        "verified_angle_deg": last_verified_angle,
+        "target_angle_deg": round(float(target_angle), 1),
+        "verified_delta_deg": last_delta,
+    }

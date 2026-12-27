@@ -15,6 +15,8 @@ export interface DetectionResult {
   framingStatus: "READY" | "STEP_BACK" | "CENTER_DANCER" | "OUT_OF_FRAME" | "NO_PERSON";
   framingMessage: string;
   isFlashWarning: boolean;
+  hipCenterX?: number;
+  armsRaised?: boolean;
   jointDeviations?: Record<string, { status: "perfect" | "minor" | "critical"; diff: number }>;
 }
 
@@ -98,6 +100,8 @@ export function useMediaPipe(active: boolean = true) {
       let framingMessage = "No dancer detected in camera frame. Step into view.";
       let fullBodyDetected = false;
       let isFlashWarning = false;
+      let hipCenterX: number | undefined;
+      let armsRaised = false;
 
       if (hasPose && posePoints) {
         // Robust key joint landmark indices:
@@ -105,6 +109,10 @@ export function useMediaPipe(active: boolean = true) {
         const shouldersVisible = (posePoints[11]?.visibility ?? 0) > 0.35 && (posePoints[12]?.visibility ?? 0) > 0.35;
         const hipsVisible = (posePoints[23]?.visibility ?? 0) > 0.35 && (posePoints[24]?.visibility ?? 0) > 0.35;
         const anklesVisible = (posePoints[27]?.visibility ?? 0) > 0.35 && (posePoints[28]?.visibility ?? 0) > 0.35;
+        hipCenterX = ((posePoints[23]?.x ?? 0.5) + (posePoints[24]?.x ?? 0.5)) / 2;
+        const shoulderY = ((posePoints[11]?.y ?? 0.5) + (posePoints[12]?.y ?? 0.5)) / 2;
+        const wristY = Math.min(posePoints[15]?.y ?? 1.0, posePoints[16]?.y ?? 1.0);
+        armsRaised = wristY < shoulderY + 0.04;
 
         // Position coordinates normalized [0, 1]
         const noseY = posePoints[0]?.y ?? 0.5;
@@ -130,11 +138,11 @@ export function useMediaPipe(active: boolean = true) {
         } else if ((leftAnkleY > 0.97 || rightAnkleY > 0.97) || !anklesVisible) {
           framingStatus = "STEP_BACK";
           isFlashWarning = true;
-          framingMessage = "⚠️ STEP BACK: Move back until feet and ghungroos are visible.";
+          framingMessage = "Step back until your head, feet, and ankles are inside the frame.";
         } else if (shouldersVisible && hipsVisible && anklesVisible) {
           fullBodyDetected = true;
           framingStatus = "READY";
-          framingMessage = "Perfect framing! Dancer is centered and ready.";
+          framingMessage = "Full body in safe zone — ready for test steps.";
         } else {
           framingStatus = "CENTER_DANCER";
           framingMessage = "Center yourself in the camera view.";
@@ -147,7 +155,9 @@ export function useMediaPipe(active: boolean = true) {
         handLandmarks: handRes?.landmarks || null,
         framingStatus,
         framingMessage,
-        isFlashWarning
+        isFlashWarning,
+        hipCenterX,
+        armsRaised,
       };
 
       setDetectionResult(res);

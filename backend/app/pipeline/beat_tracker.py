@@ -17,17 +17,86 @@ def extract_musical_beats(audio_or_video_path: str) -> np.ndarray:
     Extracts musical beat timestamps (in seconds) from audio or video using Librosa.
     Returns an empty array cleanly if audio is missing or cannot be decoded.
     """
+    res = extract_beats_with_confidence(audio_or_video_path)
+    return res["beats"]
+
+
+def extract_beats_with_confidence(
+    audio_or_video_path: Optional[str],
+    min_confidence: float = 0.35,
+    min_beats: int = 4,
+) -> Dict[str, Any]:
+    """
+    Extracts Librosa beat timestamps AND estimates rhythmic regularity confidence [0..1].
+    Flags `needs_song_timestamp: True` when audio is missing, noisy, or beat confidence
+    falls below `min_confidence` so the UI prompts for Song Name + Start/End Timestamp.
+    """
+    if not audio_or_video_path:
+        return {
+            "beats": np.array([], dtype=np.float64),
+            "tempo_bpm": None,
+            "confidence": 0.0,
+            "needs_song_timestamp": True,
+            "reason": "no_audio_track",
+        }
     try:
         import librosa
+
         y, sr = librosa.load(str(audio_or_video_path), sr=22050, mono=True)
-        if len(y) == 0:
-            return np.array([], dtype=np.float64)
+        if len(y) == 0 or float(np.max(np.abs(y))) < 1e-4:
+            return {
+                "beats": np.array([], dtype=np.float64),
+                "tempo_bpm": None,
+                "confidence": 0.0,
+                "needs_song_timestamp": True,
+                "reason": "silent_audio",
+            }
         tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
-        beat_times = librosa.frames_to_time(beat_frames, sr=sr)
-        return np.asarray(beat_times, dtype=np.float64)
+        beat_times = np.asarray(librosa.frames_to_time(beat_frames, sr=sr), dtype=np.float64)
+        tempo_val = float(np.asarray(tempo).reshape(-1)[0]) if np.size(tempo) > 0 else None
+
+        if len(beat_times) < min_beats:
+            return {
+                "beats": beat_times,
+                "tempo_bpm": tempo_val,
+                "confidence": 0.15 if len(beat_times) > 0 else 0.0,
+                "needs_song_timestamp": True,
+                "reason": "too_few_beats",
+            }
+
+        # Confidence from inter-beat interval consistency (lower CV => steadier pulse)
+        intervals = np.diff(beat_times)
+        mean_ibi = float(np.mean(intervals))
+        std_ibi = float(np.std(intervals))
+        cv = std_ibi / max(mean_ibi, 1e-4)
+        conf = float(np.clip(1.0 - (cv * 1.4), 0.0, 1.0))
+        return {
+            "beats": beat_times,
+            "tempo_bpm": round(tempo_val, 1) if tempo_val is not None else None,
+            "confidence": round(conf, 3),
+            "needs_song_timestamp": bool(conf < min_confidence),
+            "reason": None if conf >= min_confidence else "low_beat_confidence",
+        }
     except Exception as e:
         logger.warning("Librosa audio extraction failed for %s: %s", audio_or_video_path, e)
-        return np.array([], dtype=np.float64)
+        return {
+            "beats": np.array([], dtype=np.float64),
+            "tempo_bpm": None,
+            "confidence": 0.0,
+            "needs_song_timestamp": True,
+            "reason": "decode_failed",
+        }
+
+
+def build_synthetic_beat_grid(
+    song_start_s: float,
+    song_end_s: float,
+    default_bpm: float = 112.0,
+) -> np.ndarray:
+    """Locks a clean fallback beat grid to the user-supplied [start, end] song window."""
+    dur = max(1.0, float(song_end_s) - float(song_start_s))
+    step = 60.0 / max(40.0, min(220.0, float(default_bpm)))
+    return np.arange(0.0, dur, step, dtype=np.float64)
 
 
 def extract_kinematic_beats(

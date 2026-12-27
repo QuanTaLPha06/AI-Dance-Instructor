@@ -37,6 +37,8 @@ export interface SecureJobSummary {
   job_id: string;
   profile_id: string;
   song_name?: string | null;
+  song_start_s?: number | null;
+  song_end_s?: number | null;
   routine_key?: string | null;
   take_number?: number;
   previous_job_id?: string | null;
@@ -208,6 +210,8 @@ export interface DanceFeedbackReport {
   genre: string;
   reference_profile_id: string;
   song_name?: string | null;
+  song_start_s?: number | null;
+  song_end_s?: number | null;
   routine_key?: string | null;
   take_number?: number;
   previous_job_id?: string | null;
@@ -265,6 +269,8 @@ export interface RenderResult {
 export interface ComparisonMediaPayload {
   job_id: string;
   song_name?: string | null;
+  song_start_s?: number | null;
+  song_end_s?: number | null;
   routine_key?: string | null;
   take_number?: number;
   previous_job_id?: string | null;
@@ -278,6 +284,12 @@ export interface ComparisonMediaPayload {
     feedback: DanceFeedbackReport;
     render_result?: RenderResult;
     overlap_render_result?: RenderResult;
+    beat_extraction?: {
+      confidence: number;
+      tempo_bpm: number | null;
+      needs_song_timestamp: boolean;
+      reason: string | null;
+    };
   } | null;
 }
 

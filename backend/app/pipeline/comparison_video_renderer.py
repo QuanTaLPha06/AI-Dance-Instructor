@@ -346,12 +346,30 @@ class ComparisonVideoRenderer:
         def to_px(idx: int) -> Tuple[int, int]:
             return (int(round(lms_2d[idx][0] * sx)), int(round(lms_2d[idx][1] * sy)))
 
-        bone_color = (230, 200, 60) if is_reference else (255, 220, 0)
+        # Map landmark index -> worst 4-color tier & BGR for strict 4-color bone coding
+        tier_rank = {"green": 0, "yellow": 1, "orange": 2, "red": 3}
+        lm_tier: Dict[int, Tuple[str, Tuple[int, int, int]]] = {}
+        for j_name in CANONICAL_JOINT_ANGLES:
+            lm_i = JOINT_LANDMARK_INDEX[j_name]
+            if is_reference:
+                lm_tier[lm_i] = ("green", (94, 197, 34))
+            elif assessments and j_name in assessments:
+                t_name, _hex, t_bgr = classify_checkpoint_4(assessments[j_name].effective_deviation_deg)
+                lm_tier[lm_i] = (t_name, t_bgr)
+            else:
+                lm_tier[lm_i] = ("green", (94, 197, 34))
+
         for p1, p2 in SKELETON_CONNECTIONS:
             pt1, pt2 = to_px(p1), to_px(p2)
             if 0 <= pt1[0] < w and 0 <= pt1[1] < h and 0 <= pt2[0] < w and 0 <= pt2[1] < h:
                 if pt1 != (0, 0) and pt2 != (0, 0):
-                    cv2.line(canvas, pt1, pt2, bone_color, 2, cv2.LINE_AA)
+                    if is_reference:
+                        seg_bgr = (94, 197, 34)
+                    else:
+                        t1 = lm_tier.get(p1, ("green", (94, 197, 34)))
+                        t2 = lm_tier.get(p2, ("green", (94, 197, 34)))
+                        seg_bgr = t1[1] if tier_rank[t1[0]] >= tier_rank[t2[0]] else t2[1]
+                    cv2.line(canvas, pt1, pt2, seg_bgr, 3, cv2.LINE_AA)
 
         for j_idx, j_name in enumerate(CANONICAL_JOINT_ANGLES):
             lm_idx = JOINT_LANDMARK_INDEX[j_name]
@@ -403,6 +421,84 @@ class ComparisonVideoRenderer:
         ghost[:, :, 2] = np.clip(ghost[:, :, 2] * 0.92, 0, 255)
         blended = cv2.addWeighted(stu_frame_bgr.astype(np.float32), 1.0 - a, ghost, a, 0.0)
         return np.clip(blended, 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def build_correction_morph_frames(
+        original_bgr: np.ndarray,
+        corrected_bgr: np.ndarray,
+        target_size: Tuple[int, int],
+        timestamp_s: float,
+        joint_name: str,
+        original_angle_deg: float,
+        target_angle_deg: float,
+        verified_angle_deg: float,
+        brief: str,
+        num_frames: int = 18,
+    ) -> List[np.ndarray]:
+        """
+        Generates a smooth crossfade Correction Freeze-and-Morph sequence transitioning
+        from Your Frame (Red/Orange) -> Verified Qwen Corrected Frame (Green) with the
+        exact timestamp, angle delta, and concise coaching brief burned into the frame.
+        """
+        out_w, out_h = target_size
+        orig_r = cv2.resize(original_bgr, (out_w, out_h))
+        corr_r = cv2.resize(corrected_bgr, (out_w, out_h))
+        mins = int(timestamp_s // 60)
+        secs = timestamp_s % 60
+        ts_str = f"{mins:02d}:{secs:04.1f}"
+        human_j = joint_name.replace("_", " ").upper()
+
+        frames: List[np.ndarray] = []
+        n = max(4, int(num_frames))
+        for i in range(n):
+            # Smooth ease-in-out crossfade: hold orig slightly, morph, hold corrected
+            t = i / max(1, n - 1)
+            alpha = float(np.clip((t - 0.15) / 0.55, 0.0, 1.0))
+            alpha = alpha * alpha * (3.0 - 2.0 * alpha)
+            blended = cv2.addWeighted(orig_r, 1.0 - alpha, corr_r, alpha, 0.0)
+
+            # Dark top & bottom callout bars
+            cv2.rectangle(blended, (0, 0), (out_w, 42), (14, 16, 19), -1)
+            badge_col = (68, 68, 239) if alpha < 0.5 else (94, 197, 34)
+            phase_lbl = "BEFORE: YOUR TAKE" if alpha < 0.5 else "AFTER: VERIFIED QWEN FIX"
+            cv2.putText(
+                blended,
+                f"{phase_lbl}  |  {ts_str}  |  {human_j}",
+                (12, 26),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                badge_col,
+                1,
+                cv2.LINE_AA,
+            )
+
+            cv2.rectangle(blended, (0, out_h - 48), (out_w, out_h), (14, 16, 19), -1)
+            angle_txt = (
+                f"{original_angle_deg:.0f}deg -> {verified_angle_deg:.0f}deg "
+                f"(target {target_angle_deg:.0f}deg)"
+            )
+            cv2.putText(
+                blended,
+                angle_txt,
+                (12, out_h - 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (247, 246, 243),
+                1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                blended,
+                (brief or "")[:88],
+                (12, out_h - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.36,
+                (180, 190, 200),
+                1,
+                cv2.LINE_AA,
+            )
+            frames.append(blended)
+        return frames
 
     def _compose_hud_frame(
         self,
@@ -576,6 +672,7 @@ class ComparisonVideoRenderer:
         config: Optional[RenderConfig] = None,
         cancel_event: Optional[threading.Event] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        verified_keyframes: Optional[List[Dict[str, Any]]] = None,
     ) -> RenderResult:
         """
         Renders the synchronized MP4 comparison video into isolated temporary storage,
@@ -750,6 +847,31 @@ class ComparisonVideoRenderer:
                         )
                         enc_proc.stdin.write(composed.tobytes())
                         rendered_count += 1
+
+                        # Stitch verified Correction Freeze-and-Morph callout at matching Red/Orange beat
+                        if verified_keyframes:
+                            for kf in verified_keyframes:
+                                kf_t = float(kf.get("timestamp", -999.0))
+                                if not kf.get("_stitched") and abs(kf_t - s_t) <= (0.6 / max(1.0, cfg.output_fps) + 0.08):
+                                    kf["_stitched"] = True
+                                    orig_kf = kf.get("original_bgr")
+                                    corr_kf = kf.get("corrected_bgr")
+                                    if orig_kf is not None and corr_kf is not None:
+                                        morph_frames = self.build_correction_morph_frames(
+                                            original_bgr=orig_kf,
+                                            corrected_bgr=corr_kf,
+                                            target_size=(total_w, total_h),
+                                            timestamp_s=kf_t,
+                                            joint_name=str(kf.get("joint_name", "joint")),
+                                            original_angle_deg=float(kf.get("student_angle", 0.0)),
+                                            target_angle_deg=float(kf.get("target_angle", 0.0)),
+                                            verified_angle_deg=float(kf.get("verified_angle_deg", 0.0)),
+                                            brief=str(kf.get("brief", "")),
+                                            num_frames=max(8, int(round(cfg.output_fps * 1.4))),
+                                        )
+                                        for mf in morph_frames:
+                                            enc_proc.stdin.write(mf.tobytes())
+                                            rendered_count += 1
 
                 enc_proc.stdin.close()
                 try:

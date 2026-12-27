@@ -184,6 +184,8 @@ class MetadataStore:
                 overlap_video_storage_key TEXT,
                 metrics_json TEXT,
                 song_name TEXT,
+                song_start_s REAL,
+                song_end_s REAL,
                 routine_key TEXT,
                 take_number INTEGER NOT NULL DEFAULT 1,
                 previous_job_id TEXT,
@@ -208,6 +210,8 @@ class MetadataStore:
                 # Backwards-compatible column migrations for pre-existing local SQLite DBs
                 self._ensure_column(cur, "analysis_jobs", "input_payload_json", "TEXT")
                 self._ensure_column(cur, "analysis_jobs", "song_name", "TEXT")
+                self._ensure_column(cur, "analysis_jobs", "song_start_s", "REAL")
+                self._ensure_column(cur, "analysis_jobs", "song_end_s", "REAL")
                 self._ensure_column(cur, "analysis_jobs", "routine_key", "TEXT")
                 self._ensure_column(cur, "analysis_jobs", "take_number", "INTEGER NOT NULL DEFAULT 1")
                 self._ensure_column(cur, "analysis_jobs", "previous_job_id", "TEXT")
@@ -415,6 +419,8 @@ class MetadataStore:
         max_retries: int = 2,
         input_payload: Optional[Dict[str, Any]] = None,
         song_name: Optional[str] = None,
+        song_start_s: Optional[float] = None,
+        song_end_s: Optional[float] = None,
         routine_key: Optional[str] = None,
         take_number: int = 1,
         previous_job_id: Optional[str] = None,
@@ -427,8 +433,8 @@ class MetadataStore:
                 self._q(
                     """
                     INSERT INTO analysis_jobs
-                    (job_id, owner_id, profile_id, idempotency_key, job_type, status, stage, pct, retry_count, max_retries, cancel_requested, input_payload_json, song_name, routine_key, take_number, previous_job_id, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    (job_id, owner_id, profile_id, idempotency_key, job_type, status, stage, pct, retry_count, max_retries, cancel_requested, input_payload_json, song_name, song_start_s, song_end_s, routine_key, take_number, previous_job_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """
                 ),
                 (
@@ -440,6 +446,8 @@ class MetadataStore:
                     max_retries,
                     payload_json,
                     song_name,
+                    float(song_start_s) if song_start_s is not None else None,
+                    float(song_end_s) if song_end_s is not None else None,
                     routine_key,
                     int(max(1, take_number)),
                     previous_job_id,

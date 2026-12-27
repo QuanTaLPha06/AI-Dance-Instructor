@@ -62,6 +62,15 @@ function makeIdempotencyKey(): string {
   return `cmp_${Date.now().toString(36)}`;
 }
 
+function parseMmSsToSeconds(raw: string): number | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (/^\d+(\.\d+)?$/.test(cleaned)) return Math.max(0, Number(cleaned));
+  const m = cleaned.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
 export function PracticeStudioView({
   references,
   existingJobs = [],
@@ -75,6 +84,8 @@ export function PracticeStudioView({
 
   const [selectedProfileId, setSelectedProfileId] = useState<string>(initialProfileId || "");
   const [songName, setSongName] = useState<string>("");
+  const [songStartInput, setSongStartInput] = useState<string>("");
+  const [songEndInput, setSongEndInput] = useState<string>("");
   const [refFile, setRefFile] = useState<File | null>(null);
   const [refPreviewUrl, setRefPreviewUrl] = useState<string | null>(null);
   const [refDuration, setRefDuration] = useState<number | null>(null);
@@ -97,11 +108,20 @@ export function PracticeStudioView({
 
   const [cameraActive, setCameraActive] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [camStable, setCamStable] = useState(false);
+  const [camJitter, setCamJitter] = useState<number>(0);
+  const [fovStepDone, setFovStepDone] = useState(false);
+  const [gateOverride, setGateOverride] = useState(false);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const rafRef = useRef<number | null>(null);
+  const prevLumaRef = useRef<Uint8Array | null>(null);
+  const stableSinceRef = useRef<number | null>(null);
+  const hipMinRef = useRef<number>(1);
+  const hipMaxRef = useRef<number>(0);
+  const armsSeenRef = useRef<boolean>(false);
 
   const { isLoaded: mpLoaded, detectionResult, processVideoFrame } = useMediaPipe(cameraActive);
 
@@ -154,6 +174,14 @@ export function PracticeStudioView({
     }
     setIsRecording(false);
     setCameraActive(false);
+    prevLumaRef.current = null;
+    stableSinceRef.current = null;
+    hipMinRef.current = 1;
+    hipMaxRef.current = 0;
+    armsSeenRef.current = false;
+    setCamStable(false);
+    setCamJitter(0);
+    setFovStepDone(false);
   }, []);
 
   useEffect(() => {
@@ -164,15 +192,67 @@ export function PracticeStudioView({
   }, [stopCamera]);
 
   useEffect(() => {
-    if (!cameraActive || !mpLoaded) return;
+    if (!cameraActive) return;
+    const probeCanvas = document.createElement("canvas");
+    probeCanvas.width = 48;
+    probeCanvas.height = 27;
+    const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
     let lastTs = -1;
+    let lastSample = 0;
+
     const loop = () => {
       const vid = videoElRef.current;
       if (vid && vid.readyState >= 2) {
         const ts = performance.now();
-        if (ts > lastTs) {
+        // 1. Camera Stability Check (mean absolute luminance shift over 1.5s)
+        if (probeCtx && ts - lastSample >= 150) {
+          lastSample = ts;
+          probeCtx.drawImage(vid, 0, 0, 48, 27);
+          const data = probeCtx.getImageData(0, 0, 48, 27).data;
+          const luma = new Uint8Array(48 * 27);
+          for (let i = 0; i < 48 * 27; i++) {
+            luma[i] = Math.round(
+              data[i * 4] * 0.299 + data[i * 4 + 1] * 0.587 + data[i * 4 + 2] * 0.114
+            );
+          }
+          if (prevLumaRef.current) {
+            let sum = 0;
+            // Measure outer border background rows/cols to avoid dancer motion triggering shake
+            let count = 0;
+            for (let y = 0; y < 27; y++) {
+              for (let x = 0; x < 48; x++) {
+                if (x < 7 || x >= 41 || y < 5) {
+                  const idx = y * 48 + x;
+                  sum += Math.abs(luma[idx] - prevLumaRef.current[idx]);
+                  count++;
+                }
+              }
+            }
+            const shift = count > 0 ? sum / count : 0;
+            setCamJitter(Number(shift.toFixed(1)));
+            if (shift <= 8.5) {
+              if (stableSinceRef.current === null) stableSinceRef.current = ts;
+              if (ts - stableSinceRef.current >= 1500) setCamStable(true);
+            } else {
+              stableSinceRef.current = null;
+              setCamStable(false);
+            }
+          }
+          prevLumaRef.current = luma;
+        }
+
+        // 2. Step-Back & FOV Test Steps (head-to-ankle + left/right test steps + arms raised)
+        if (mpLoaded && ts > lastTs) {
           lastTs = ts;
-          processVideoFrame(vid, ts);
+          const res = processVideoFrame(vid, ts);
+          if (res.framingStatus === "READY" && typeof res.hipCenterX === "number") {
+            hipMinRef.current = Math.min(hipMinRef.current, res.hipCenterX);
+            hipMaxRef.current = Math.max(hipMaxRef.current, res.hipCenterX);
+            if (res.armsRaised) armsSeenRef.current = true;
+            if (hipMaxRef.current - hipMinRef.current >= 0.14 && armsSeenRef.current) {
+              setFovStepDone(true);
+            }
+          }
         }
       }
       rafRef.current = requestAnimationFrame(loop);
@@ -307,6 +387,8 @@ export function PracticeStudioView({
         profileId: selectedProfileId,
         studentVideoObjectKey: key,
         songName: songName.trim() || matchedRef?.dancer_name || "Routine",
+        songStartS: parseMmSsToSeconds(songStartInput),
+        songEndS: parseMmSsToSeconds(songEndInput),
         renderVideo: true,
         renderProfile,
         renderMode,
@@ -709,33 +791,92 @@ export function PracticeStudioView({
                 </div>
 
                 {cameraActive && (
-                  <div className="flex items-center gap-2">
-                    {!isRecording ? (
+                  <div className="space-y-3">
+                    {/* 3-Step Camera Readiness Gate */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                      <div
+                        className={`rounded-lg border px-3 py-2 ${
+                          camStable
+                            ? "border-[#22C55E]/40 bg-[#ECFDF5] text-[#15803D]"
+                            : "border-[#F97316]/40 bg-[#FFF7ED] text-[#C2410C]"
+                        }`}
+                      >
+                        <p className="font-mono font-semibold uppercase text-[10px]">
+                          1. Stability {camStable ? "✓" : "…"}
+                        </p>
+                        <p className="mt-0.5 leading-snug">
+                          {camStable
+                            ? `Locked (jitter ${camJitter})`
+                            : `Stabilize camera on flat surface (${camJitter})`}
+                        </p>
+                      </div>
+                      <div
+                        className={`rounded-lg border px-3 py-2 ${
+                          fovStepDone
+                            ? "border-[#22C55E]/40 bg-[#ECFDF5] text-[#15803D]"
+                            : "border-[#E5E4DF] bg-[#F7F6F3] text-[#5A5E66]"
+                        }`}
+                      >
+                        <p className="font-mono font-semibold uppercase text-[10px]">
+                          2. Step-Back FOV {fovStepDone ? "✓" : "…"}
+                        </p>
+                        <p className="mt-0.5 leading-snug">
+                          {fovStepDone
+                            ? "Head-to-ankle + arms calibrated"
+                            : "Step back, raise arms & take 2 steps left/right"}
+                        </p>
+                      </div>
+                      <div
+                        className={`rounded-lg border px-3 py-2 ${
+                          (camStable && fovStepDone) || gateOverride
+                            ? "border-[#22C55E]/40 bg-[#ECFDF5] text-[#15803D]"
+                            : "border-[#E5E4DF] bg-[#F7F6F3] text-[#5A5E66]"
+                        }`}
+                      >
+                        <p className="font-mono font-semibold uppercase text-[10px]">
+                          3. Record Gate {(camStable && fovStepDone) || gateOverride ? "READY" : "LOCKED"}
+                        </p>
+                        <label className="mt-1 inline-flex items-center gap-1.5 cursor-pointer text-[10px]">
+                          <input
+                            type="checkbox"
+                            checked={gateOverride}
+                            onChange={(e) => setGateOverride(e.target.checked)}
+                            className="accent-[#B85038]"
+                          />
+                          <span>Override gate (testing)</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {!isRecording ? (
+                        <button
+                          type="button"
+                          onClick={startRecording}
+                          disabled={!((camStable && fovStepDone) || gateOverride)}
+                          className="studio-btn-primary px-4 py-2 text-xs inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          Start Recording
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={stopRecording}
+                          className="px-4 py-2 rounded-lg bg-[#C53030] text-white text-xs font-medium inline-flex items-center gap-1.5"
+                        >
+                          <Square className="w-3.5 h-3.5" />
+                          Stop Recording
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={startRecording}
-                        className="studio-btn-primary px-4 py-2 text-xs inline-flex items-center gap-1.5"
+                        onClick={stopCamera}
+                        className="studio-btn-secondary px-3 py-2 text-xs"
                       >
-                        <Camera className="w-3.5 h-3.5" />
-                        Start Recording
+                        Close Camera
                       </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={stopRecording}
-                        className="px-4 py-2 rounded-lg bg-[#C53030] text-white text-xs font-medium inline-flex items-center gap-1.5"
-                      >
-                        <Square className="w-3.5 h-3.5" />
-                        Stop Recording
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={stopCamera}
-                      className="studio-btn-secondary px-3 py-2 text-xs"
-                    >
-                      Close Camera
-                    </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -810,6 +951,38 @@ export function PracticeStudioView({
                     : `New routine · Starting at Take #1`}
                 </p>
               )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="inp-song-start" className="block text-[11px] font-medium text-[#5A5E66] mb-1">
+                  Song Start (optional)
+                </label>
+                <input
+                  id="inp-song-start"
+                  type="text"
+                  value={songStartInput}
+                  onChange={(e) => setSongStartInput(e.target.value)}
+                  placeholder="0:42"
+                  className="w-full rounded-lg border border-[#E5E4DF] bg-white px-2.5 py-1.5 font-mono text-xs text-[#141619] placeholder:text-[#686D76] focus:border-[#B85038] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="inp-song-end" className="block text-[11px] font-medium text-[#5A5E66] mb-1">
+                  Song End (optional)
+                </label>
+                <input
+                  id="inp-song-end"
+                  type="text"
+                  value={songEndInput}
+                  onChange={(e) => setSongEndInput(e.target.value)}
+                  placeholder="1:12"
+                  className="w-full rounded-lg border border-[#E5E4DF] bg-white px-2.5 py-1.5 font-mono text-xs text-[#141619] placeholder:text-[#686D76] focus:border-[#B85038] focus:outline-none"
+                />
+              </div>
+              <p className="col-span-2 text-[10px] text-[#686D76] -mt-1">
+                Used automatically to lock the beat grid if audio is missing or noisy.
+              </p>
             </div>
 
             <div>

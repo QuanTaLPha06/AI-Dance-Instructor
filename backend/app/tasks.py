@@ -154,6 +154,8 @@ def ingest_reference_task(
 def generate_coaching_feedback_task(
     comparison_report_dict: Dict[str, Any],
     song_name: Optional[str] = None,
+    song_start_s: Optional[float] = None,
+    song_end_s: Optional[float] = None,
     routine_key: Optional[str] = None,
     take_number: int = 1,
     previous_job_id: Optional[str] = None,
@@ -285,6 +287,8 @@ def analyze_and_render_task(
     render_profile: str = RenderProfile.DETAILED_ANALYSIS.value,
     audio_mode: str = AudioMode.AUTO.value,
     song_name: Optional[str] = None,
+    song_start_s: Optional[float] = None,
+    song_end_s: Optional[float] = None,
     routine_key: Optional[str] = None,
     take_number: int = 1,
     previous_job_id: Optional[str] = None,
@@ -320,9 +324,23 @@ def analyze_and_render_task(
         stu_probe = pre.probe_and_validate(stu_local_path)
         stu_plan = pre.compute_sampling_plan(stu_probe)
         with tempfile.TemporaryDirectory() as tmpdir_audio:
+            from app.pipeline.beat_tracker import (
+                build_synthetic_beat_grid,
+                extract_beats_with_confidence,
+            )
+
             wav_p = Path(tmpdir_audio) / "stu_audio.wav"
             extracted_wav = pre.extract_audio_wav(stu_local_path, stu_probe, wav_p)
-            stu_beats = extract_musical_beats(extracted_wav) if extracted_wav else np.array([], dtype=np.float32)
+            beat_info = extract_beats_with_confidence(str(extracted_wav) if extracted_wav else None)
+            if (
+                beat_info["needs_song_timestamp"]
+                and song_start_s is not None
+                and song_end_s is not None
+                and float(song_end_s) > float(song_start_s)
+            ):
+                stu_beats = build_synthetic_beat_grid(float(song_start_s), float(song_end_s))
+            else:
+                stu_beats = beat_info["beats"]
             stu_seq = PoseSequenceExtractor().extract_from_stream(
                 pre.stream_normalized_frames(stu_local_path, stu_probe, stu_plan)
             )

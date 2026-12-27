@@ -269,6 +269,8 @@ export async function createComparisonJob(params: {
   profileId: string;
   studentVideoObjectKey: string;
   songName?: string;
+  songStartS?: number | null;
+  songEndS?: number | null;
   renderVideo?: boolean;
   renderProfile?: RenderProfile;
   renderMode?: RenderMode;
@@ -284,6 +286,8 @@ export async function createComparisonJob(params: {
       profile_id: params.profileId,
       student_video_object_key: params.studentVideoObjectKey,
       song_name: params.songName || undefined,
+      song_start_s: params.songStartS ?? undefined,
+      song_end_s: params.songEndS ?? undefined,
       render_video: params.renderVideo ?? true,
       render_profile: params.renderProfile || "detailed_analysis",
       render_mode: params.renderMode || "side_by_side",
