@@ -175,6 +175,8 @@ def test_w2_2_s3_object_storage_presign_and_user_isolation(tmp_path: Path):
     assert put_info["backend"] == "s3"
     assert put_info["object_key"] == "users/alice/student_videos/take1.mp4"
     assert put_info["upload_url"] == "https://s3.example.com/signed-url"
+    assert put_info["headers"]["Content-Type"] == "video/mp4"
+    assert put_info["headers"]["x-amz-server-side-encryption"] == "AES256"
 
     assert s3.get_bytes("users/alice/reports/r1.json", expected_owner_id="alice") == b'{"ok":true}'
     with pytest.raises(PermissionError):

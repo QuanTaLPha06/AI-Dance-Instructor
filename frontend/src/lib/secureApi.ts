@@ -215,12 +215,19 @@ export function putBinaryWithProgress(
   file: File | Blob,
   contentType: string,
   onProgress?: (percent: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extraHeaders?: Record<string, string>
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", resolveApiUrl(url));
-    xhr.setRequestHeader("Content-Type", contentType);
+    const headersToSend: Record<string, string> = {
+      "Content-Type": contentType,
+      ...(extraHeaders || {}),
+    };
+    for (const [key, value] of Object.entries(headersToSend)) {
+      xhr.setRequestHeader(key, value);
+    }
     if (signal) {
       if (signal.aborted) {
         reject(new DOMException("Upload cancelled.", "AbortError"));
@@ -259,7 +266,7 @@ export async function uploadVideoDirect(
   if (!pre.upload_url || !pre.object_key) {
     throw new Error("Server did not return a presigned upload URL.");
   }
-  await putBinaryWithProgress(pre.upload_url, file, mime, onProgress, signal);
+  await putBinaryWithProgress(pre.upload_url, file, mime, onProgress, signal, pre.headers);
   return pre.object_key;
 }
 

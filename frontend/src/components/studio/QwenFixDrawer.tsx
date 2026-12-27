@@ -24,12 +24,12 @@ export function QwenFixDrawer({ item, onClose }: QwenFixDrawerProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0E1013]/75 p-4 backdrop-blur-xs animate-stage-in"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0E1013]/75 p-4 overflow-y-auto backdrop-blur-xs animate-stage-in"
       role="dialog"
       aria-modal="true"
       aria-label={`Qwen pose fix for ${item.joint_name.replaceAll("_", " ")}`}
     >
-      <div className="w-full max-w-2xl rounded-2xl bg-[#14171C] border border-[#262A31] text-white overflow-hidden shadow-[0_28px_70px_rgba(0,0,0,0.6)]">
+      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-[#14171C] border border-[#262A31] text-white shadow-[0_28px_70px_rgba(0,0,0,0.6)]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-[#262A31] flex items-start justify-between gap-4">
           <div className="space-y-1">

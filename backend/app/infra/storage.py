@@ -297,11 +297,12 @@ class S3ObjectStorage:
     ) -> Dict[str, Any]:
         storage_key = _build_key(owner_id, category, filename)
         ttl = int(ttl_sec or get_settings().signed_url_ttl_sec)
+        sse_args = self._sse_args()
         params: Dict[str, Any] = {
             "Bucket": self.bucket,
             "Key": storage_key,
             "ContentType": content_type,
-            **self._sse_args(),
+            **sse_args,
         }
         url = str(
             self._s3.generate_presigned_url(
@@ -310,6 +311,11 @@ class S3ObjectStorage:
                 ExpiresIn=ttl,
             )
         )
+        signed_headers: Dict[str, str] = {"Content-Type": content_type}
+        if "ServerSideEncryption" in sse_args:
+            signed_headers["x-amz-server-side-encryption"] = sse_args["ServerSideEncryption"]
+        if "SSEKMSKeyId" in sse_args:
+            signed_headers["x-amz-server-side-encryption-aws-kms-key-id"] = sse_args["SSEKMSKeyId"]
         return {
             "backend": "s3",
             "method": "PUT",
@@ -317,7 +323,7 @@ class S3ObjectStorage:
             "object_key": storage_key,
             "content_type": content_type,
             "expires_in": ttl,
-            "headers": {"Content-Type": content_type},
+            "headers": signed_headers,
         }
 
     def delete_object(self, storage_key: str) -> None:
