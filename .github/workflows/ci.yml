@@ -82,7 +82,7 @@ jobs:
 
       - name: Run backend pytest suite
         working-directory: backend
-        run: pytest tests -q
+        run: python -m pytest tests -q
 
   frontend-and-e2e:
     name: Frontend (Lint + Typecheck + Build + Playwright + Axe WCAG AA)
@@ -104,6 +104,8 @@ jobs:
 
       - name: Lint, typecheck, unit tests & production build
         working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_URL: http://127.0.0.1:8000
         run: |
           npm run lint
           npm run typecheck
@@ -119,7 +121,9 @@ jobs:
         env:
           PLAYWRIGHT_BASE_URL: http://127.0.0.1:3000
           CI: "true"
-        run: npx playwright test e2e/studio_qa.spec.ts --reporter=list
+        run: |
+          mkdir -p e2e/screenshots
+          npx playwright test e2e/studio_qa.spec.ts --reporter=list
 
       - name: Upload Playwright screenshots & report
         if: always()
