@@ -111,6 +111,22 @@ class SecuritySettings(BaseModel):
         )
     )
 
+    # Google OAuth / Identity Services Sign-In
+    google_client_id: Optional[str] = Field(
+        default_factory=lambda: (os.getenv("GOOGLE_CLIENT_ID") or os.getenv("NEXT_PUBLIC_GOOGLE_CLIENT_ID") or "").strip() or None
+    )
+
+    # Free Qwen Space Defaults (no payment card required)
+    qwen_provider_mode: str = Field(
+        default_factory=lambda: (os.getenv("QWEN_PROVIDER_MODE") or "free_spaces").strip().lower()
+    )
+    qwen_anypose_space: str = Field(
+        default_factory=lambda: (os.getenv("QWEN_ANYPOSE_SPACE") or "linoyts/Qwen-Image-Edit-2511-AnyPose").strip()
+    )
+    qwen_fast_space: str = Field(
+        default_factory=lambda: (os.getenv("QWEN_FAST_SPACE") or "linoyts/Qwen-Image-Edit-2511-Fast").strip()
+    )
+
     def validate_production_secrets(self) -> None:
         if self.env == "production":
             if not os.getenv("AIDANCE_JWT_SECRET") or len(self.jwt_secret) < 32:

@@ -11,10 +11,12 @@ Provides:
 
 from __future__ import annotations
 
+import secrets
 import time
 import uuid
 from typing import Optional
 
+import requests
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
@@ -51,6 +53,10 @@ class LoginRequest(BaseModel):
 
 class RefreshBody(BaseModel):
     refresh_token: Optional[str] = None
+
+
+class GoogleAuthRequest(BaseModel):
+    credential: str = Field(..., min_length=20, max_length=4096)
 
 
 def _public_user(user_row: dict) -> dict:
@@ -232,6 +238,90 @@ def logout(
         coord.db.revoke_refresh_token(hash_refresh_token(aidance_refresh))
     response.delete_cookie(key=REFRESH_COOKIE_NAME, path="/api/v1/auth")
     return {"status": "logged_out"}
+
+
+@router.get("/config")
+def get_auth_config():
+    """Public auth configuration so frontend discovers Google Sign-In dynamically."""
+    settings = get_settings()
+    return {
+        "google_enabled": bool(settings.google_client_id),
+        "google_client_id": settings.google_client_id,
+    }
+
+
+@router.post("/google")
+def google_login(
+    payload: GoogleAuthRequest,
+    response: Response,
+    coord: HardenedPipelineCoordinator = Depends(get_coordinator),
+):
+    """
+    Verifies a real Google Identity Services ID token against Google's tokeninfo endpoint,
+    enforces `aud == GOOGLE_CLIENT_ID` and `email_verified == true`, finds or creates the
+    account, and issues the same first-party JWT + HttpOnly refresh cookie session.
+    """
+    settings = get_settings()
+    if not settings.google_client_id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google Sign-In is not configured yet (set GOOGLE_CLIENT_ID).",
+        )
+
+    coord.rate_limiter.check_limit("auth_google:global", 60, 60)
+    try:
+        resp = requests.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": payload.credential},
+            timeout=8.0,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to reach Google token verification endpoint.",
+        ) from exc
+
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Google ID token.",
+        )
+
+    info = resp.json() if resp.content else {}
+    aud = str(info.get("aud") or "")
+    email_verified = str(info.get("email_verified") or "").lower() in {"true", "1"}
+    raw_email = str(info.get("email") or "").strip().lower()
+    full_name = str(info.get("name") or raw_email.split("@")[0]).strip()[:120]
+
+    if aud != settings.google_client_id or not email_verified or not raw_email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Google token audience mismatch or email not verified.",
+        )
+
+    email = validate_email(raw_email)
+    user_row = coord.db.get_user_by_email(email)
+    if user_row is None:
+        user_id = f"usr_{uuid.uuid4().hex[:16]}"
+        # Random unguessable password hash so Google accounts cannot be password-stuffed
+        pw_hash = hash_password(secrets.token_urlsafe(32))
+        user_row = coord.db.create_user(
+            user_id=user_id,
+            email=email,
+            password_hash=pw_hash,
+            full_name=full_name,
+            role="user",
+        )
+        log_audit_event("user_registered_google", user_id, "user", user_id, "ok")
+    elif not user_row.get("is_active", 1):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is deactivated.",
+        )
+    else:
+        log_audit_event("login_succeeded_google", user_row["user_id"], "user", user_row["user_id"], "ok")
+
+    return _issue_session(response, coord, user_row)
 
 
 @router.get("/me")

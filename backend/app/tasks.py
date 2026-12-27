@@ -399,8 +399,12 @@ def analyze_and_render_task(
             previous_take_summary=prev_summary,
         )
 
-        # Honest Qwen keyframe previews on top 2-3 Red/Orange frames (never blocks video render)
-        if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("HF_TOKEN"):
+        # Honest Qwen keyframe previews on top 4-6 Red/Orange frames (defaults to FREE ZeroGPU HF Spaces)
+        qwen_mode = (os.getenv("QWEN_PROVIDER_MODE") or "free_spaces").strip().lower()
+        qwen_enabled = not os.getenv("PYTEST_CURRENT_TEST") and (
+            qwen_mode == "free_spaces" or bool(os.getenv("HF_TOKEN"))
+        )
+        if qwen_enabled:
             from app.pipeline.qwen_pose_corrector import generate_honest_keyframe_fix
             import cv2
 

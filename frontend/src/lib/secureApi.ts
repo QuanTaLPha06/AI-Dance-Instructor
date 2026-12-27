@@ -154,6 +154,29 @@ export async function loginUser(email: string, password: string): Promise<AuthSe
   return data;
 }
 
+export interface AuthConfig {
+  google_enabled: boolean;
+  google_client_id: string | null;
+}
+
+export async function fetchAuthConfig(): Promise<AuthConfig> {
+  try {
+    return await apiFetch<AuthConfig>("/api/v1/auth/config");
+  } catch {
+    return { google_enabled: false, google_client_id: null };
+  }
+}
+
+export async function googleLoginUser(credential: string): Promise<AuthSessionResponse> {
+  const data = await apiFetch<AuthSessionResponse>("/api/v1/auth/google", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ credential }),
+  });
+  setAccessToken(data.access_token);
+  return data;
+}
+
 export async function logoutUser(): Promise<void> {
   await apiFetch("/api/v1/auth/logout", { method: "POST" }).catch(() => undefined);
   setAccessToken(null);

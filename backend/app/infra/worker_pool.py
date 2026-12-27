@@ -665,8 +665,13 @@ class HardenedPipelineCoordinator:
         )
 
         # Parallel closed-loop Qwen keyframe correction + MediaPipe verify on top 4-6 Red/Orange beats
+        # Defaults to FREE ZeroGPU HF Spaces (`QWEN_PROVIDER_MODE=free_spaces`, no payment method needed).
         verified_keyframes: list[Dict[str, Any]] = []
-        if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("HF_TOKEN"):
+        qwen_mode = (os.getenv("QWEN_PROVIDER_MODE") or "free_spaces").strip().lower()
+        qwen_enabled = not os.getenv("PYTEST_CURRENT_TEST") and (
+            qwen_mode == "free_spaces" or bool(os.getenv("HF_TOKEN"))
+        )
+        if qwen_enabled:
             from app.pipeline.qwen_pose_corrector import generate_honest_keyframe_fix
             import cv2
 

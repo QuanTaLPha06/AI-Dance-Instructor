@@ -15,9 +15,20 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://aidance-studio.vercel.app"),
   title: "AiDance Studio — Universal 30s Choreography Coach",
   description:
     "Upload any choreographer clip and your own take. Get Side-by-Side and Overlap videos with 4-color checkpoints, Qwen AI pose corrections, and song-by-song progress memory.",
+  icons: {
+    icon: "/brand/aidance-logo.png",
+    apple: "/brand/aidance-logo.png",
+  },
+  openGraph: {
+    title: "AiDance Studio — Universal 30s Choreography Coach",
+    description:
+      "Master any 30-second choreography, beat by beat, with 4-color checkpoints, verified AI pose corrections, and routine memory.",
+    images: ["/brand/aidance-logo.png"],
+  },
 };
 
 export default function RootLayout({

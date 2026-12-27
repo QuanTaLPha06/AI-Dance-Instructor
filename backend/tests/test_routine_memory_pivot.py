@@ -152,6 +152,7 @@ def test_memory_diff_distinguishes_resolved_vs_persistent():
 
 
 def test_honest_qwen_fallback_never_fabricates_score(monkeypatch):
+    monkeypatch.setenv("QWEN_PROVIDER_MODE", "fal-ai")
     monkeypatch.delenv("HF_TOKEN", raising=False)
     blank = np.zeros((120, 160, 3), dtype=np.uint8)
     res = generate_honest_keyframe_fix(

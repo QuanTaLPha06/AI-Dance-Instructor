@@ -1226,6 +1226,116 @@ def evaluate_closed_loop_acceptance(
     return False, delta
 
 
+def _extract_gradio_image_pil(res: Any) -> Optional[Image.Image]:
+    """Extracts a PIL Image from Gradio Space tuple/gallery/dict/path outputs."""
+    import urllib.request
+
+    item = res[0] if isinstance(res, (tuple, list)) and res else res
+    if isinstance(item, list) and item:
+        item = item[0]
+    path_str: Optional[str] = None
+    url_str: Optional[str] = None
+    if isinstance(item, dict):
+        inner = item.get("image") if isinstance(item.get("image"), dict) else item
+        path_str = inner.get("path")
+        url_str = inner.get("url")
+    elif isinstance(item, str):
+        if item.startswith("http"):
+            url_str = item
+        else:
+            path_str = item
+    if path_str and os.path.exists(path_str):
+        return Image.open(path_str).convert("RGB")
+    if url_str and url_str.startswith(("https://", "http://")):
+        with urllib.request.urlopen(url_str, timeout=20.0) as resp:  # nosec B310
+            return Image.open(io.BytesIO(resp.read())).convert("RGB")
+    return None
+
+
+def _invoke_free_qwen_space(
+    orig_bytes: bytes,
+    prompt: str,
+    hf_token: Optional[str] = None,
+    pose_ref_bytes: Optional[bytes] = None,
+) -> Tuple[Optional[Image.Image], str]:
+    """
+    Calls FREE Hugging Face ZeroGPU Gradio Spaces (ZERO credit card required).
+    Tries fast 4-step public Spaces in order before gracefully giving up.
+    """
+    import tempfile
+    try:
+        from gradio_client import Client, handle_file
+    except ImportError:
+        return None, "gradio_client_missing"
+
+    tok = (hf_token or os.getenv("HF_TOKEN") or "").strip() or None
+    fast_space = (os.getenv("QWEN_FAST_SPACE") or "multimodalart/Qwen-Image-Edit-Fast").strip()
+    anypose_space = (os.getenv("QWEN_ANYPOSE_SPACE") or "linoyts/Qwen-Image-Edit-2511-AnyPose").strip()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        stu_path = os.path.join(tmpdir, "student.png")
+        with open(stu_path, "wb") as f_out:
+            f_out.write(orig_bytes)
+
+        candidates: List[Tuple[str, str]] = []
+        if pose_ref_bytes:
+            candidates.append((anypose_space, "anypose"))
+        candidates.append((fast_space, "fast"))
+        candidates.append(("Qwen/Qwen-Image-Edit-2509", "gallery"))
+
+        ref_path: Optional[str] = None
+        if pose_ref_bytes:
+            ref_path = os.path.join(tmpdir, "choreo.png")
+            with open(ref_path, "wb") as f_ref:
+                f_ref.write(pose_ref_bytes)
+
+        last_err = "free_space_unavailable"
+        for space_id, mode in candidates:
+            try:
+                client = Client(space_id, token=tok, verbose=False)
+                if mode == "anypose" and ref_path:
+                    res = client.predict(
+                        reference_image=handle_file(stu_path),
+                        pose_image=handle_file(ref_path),
+                        prompt=prompt,
+                        seed=0,
+                        randomize_seed=True,
+                        true_guidance_scale=1.0,
+                        num_inference_steps=4,
+                        rewrite_prompt=False,
+                        api_name="/infer",
+                    )
+                elif mode == "fast":
+                    res = client.predict(
+                        image=handle_file(stu_path),
+                        prompt=prompt,
+                        seed=0,
+                        randomize_seed=True,
+                        true_guidance_scale=1.0,
+                        num_inference_steps=4,
+                        rewrite_prompt=False,
+                        api_name="/infer",
+                    )
+                else:
+                    res = client.predict(
+                        images=[{"image": handle_file(stu_path), "caption": None}],
+                        prompt=prompt,
+                        seed=0,
+                        randomize_seed=True,
+                        true_guidance_scale=2.0,
+                        num_inference_steps=8,
+                        rewrite_prompt=False,
+                        api_name="/infer",
+                    )
+                img = _extract_gradio_image_pil(res)
+                if isinstance(img, Image.Image):
+                    return img, f"free_space:{space_id}"
+            except Exception as exc:
+                last_err = f"free_space_error:{space_id}:{type(exc).__name__}"
+                continue
+        return None, last_err
+
+
 def generate_honest_keyframe_fix(
     student_frame_bgr: np.ndarray,
     joint_name: str,
@@ -1235,17 +1345,21 @@ def generate_honest_keyframe_fix(
     hf_token: Optional[str] = None,
     model_id: str = "Qwen/Qwen-Image-Edit-2511",
     max_attempts: int = 2,
+    choreographer_frame_bgr: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Closed-loop Qwen Image-to-Image pose correction + mandatory MediaPipe verification:
-    - Generates a corrected frame with an explicit angular instruction.
+    - Defaults to FREE Hugging Face ZeroGPU Gradio Spaces (`QWEN_PROVIDER_MODE=free_spaces`),
+      requiring NO payment method or credit card.
+    - Uses paid HF `fal-ai` Inference Provider ONLY when `QWEN_PROVIDER_MODE=fal-ai`.
     - Re-runs MediaPipe on the output to measure `verified_angle_deg`.
     - Accepts ONLY if error decreased by >= 40% or landed within <= 10° of target.
     - Retries once with a tighter surgical prompt if attempt 1 fails the gate.
     - NEVER fabricates scores; gracefully returns `qwen_preview_status: "unavailable"`.
     """
+    provider_mode = (os.getenv("QWEN_PROVIDER_MODE") or "free_spaces").strip().lower()
     token = (hf_token or os.getenv("HF_TOKEN") or "").strip()
-    if not token or not HAS_HF_HUB:
+    if provider_mode == "fal-ai" and (not token or not HAS_HF_HUB):
         return {
             "qwen_preview_status": "unavailable",
             "verified": False,
@@ -1262,6 +1376,11 @@ def generate_honest_keyframe_fix(
     orig_buf = io.BytesIO()
     Image.fromarray(cv2.cvtColor(student_frame_bgr, cv2.COLOR_BGR2RGB)).save(orig_buf, format="PNG")
     orig_bytes = orig_buf.getvalue()
+    pose_ref_bytes: Optional[bytes] = None
+    if choreographer_frame_bgr is not None:
+        rb = io.BytesIO()
+        Image.fromarray(cv2.cvtColor(choreographer_frame_bgr, cv2.COLOR_BGR2RGB)).save(rb, format="PNG")
+        pose_ref_bytes = rb.getvalue()
     human_joint = joint_name.replace("_", " ")
 
     prompts = [
@@ -1277,8 +1396,10 @@ def generate_honest_keyframe_fix(
         ),
     ]
 
-    provider = (os.getenv("HF_INFERENCE_PROVIDER") or "fal-ai").strip() or "auto"
-    client = InferenceClient(provider=provider, api_key=token, timeout=35.0)
+    fal_client = None
+    if provider_mode == "fal-ai":
+        provider = (os.getenv("HF_INFERENCE_PROVIDER") or "fal-ai").strip() or "auto"
+        fal_client = InferenceClient(provider=provider, api_key=token, timeout=35.0)
     tracker = YoloMediaPipePoseTracker()
     last_reason = "pose_reverification_failed"
     last_verified_angle: Optional[float] = None
@@ -1287,11 +1408,27 @@ def generate_honest_keyframe_fix(
     try:
         attempts = max(1, min(2, int(max_attempts)))
         for idx in range(attempts):
-            try:
-                corrected_pil = client.image_to_image(orig_bytes, prompt=prompts[idx], model=model_id)
-            except Exception as exc:
-                last_reason = f"qwen_error:{type(exc).__name__}"
-                continue
+            corrected_pil: Optional[Image.Image] = None
+            if provider_mode == "free_spaces":
+                corrected_pil, src_info = _invoke_free_qwen_space(
+                    orig_bytes=orig_bytes,
+                    prompt=prompts[idx],
+                    hf_token=token or None,
+                    pose_ref_bytes=pose_ref_bytes,
+                )
+                if corrected_pil is None:
+                    last_reason = src_info
+                    continue
+            else:
+                assert fal_client is not None
+                try:
+                    out = fal_client.image_to_image(orig_bytes, prompt=prompts[idx], model=model_id)
+                    if isinstance(out, Image.Image):
+                        corrected_pil = out
+                except Exception as exc:
+                    last_reason = f"qwen_error:{type(exc).__name__}"
+                    continue
+
             if not isinstance(corrected_pil, Image.Image):
                 last_reason = "invalid_model_output"
                 continue

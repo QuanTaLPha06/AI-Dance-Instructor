@@ -139,9 +139,11 @@ export function StudioShell({
     <div className="flex flex-col h-full bg-white border-r border-[#E5E4DF]">
       <div className="px-5 py-5 border-b border-[#E5E4DF] flex items-center justify-between">
         <div className="flex items-center gap-2.5">
-          <div className="h-7 w-7 rounded-md bg-[#141619] text-white flex items-center justify-center font-mono text-[11px] font-bold">
-            AD
-          </div>
+          <img
+            src="/brand/aidance-logo.png"
+            alt="AiDance Studio logo"
+            className="h-8 w-8 rounded-lg object-cover ring-1 ring-black/10 shrink-0"
+          />
           <span className="text-sm font-semibold tracking-tight text-[#141619]">AiDance Studio</span>
         </div>
         <button
@@ -245,6 +247,11 @@ export function StudioShell({
             >
               <Menu className="w-5 h-5" />
             </button>
+            <img
+              src="/brand/aidance-logo.png"
+              alt="AiDance Studio logo"
+              className="h-7 w-7 rounded-md object-cover ring-1 ring-black/10 shrink-0"
+            />
             <span className="text-sm font-semibold tracking-tight text-[#141619] truncate">
               AiDance Studio
             </span>
