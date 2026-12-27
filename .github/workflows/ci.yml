@@ -76,13 +76,39 @@ jobs:
       - name: Bandit security scan (High + Medium)
         run: python -m bandit -r backend/app/core backend/app/infra -ll -q
 
+      - name: Download MediaPipe Pose Landmarker model
+        run: |
+          mkdir -p backend/models
+          curl -fsSL --retry 3 "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task" -o backend/models/pose_landmarker_lite.task
+          test -s backend/models/pose_landmarker_lite.task
+
       - name: Alembic upgrade head against live PostgreSQL 16
         working-directory: backend
         run: alembic -c alembic.ini upgrade head
 
       - name: Run backend pytest suite
         working-directory: backend
-        run: python -m pytest tests -q
+        run: python -m pytest tests -vv --tb=short --junitxml=pytest-report.xml
+
+      - name: Emit pytest failure annotations
+        if: failure()
+        working-directory: backend
+        run: |
+          python - <<'EOF'
+          import xml.etree.ElementTree as ET, pathlib
+          p = pathlib.Path("pytest-report.xml")
+          if not p.exists():
+              raise SystemExit(0)
+          tree = ET.parse(p)
+          for tc in tree.findall(".//testcase"):
+              fail = tc.find("failure")
+              if fail is None:
+                  fail = tc.find("error")
+              if fail is not None:
+                  msg = (fail.attrib.get("message") or fail.text or "").replace("\n", " ").replace("\r", "")[:300]
+                  name = f"{tc.attrib.get('classname')}.{tc.attrib.get('name')}"
+                  print(f"::error title={name}::{msg}")
+          EOF
 
   frontend-and-e2e:
     name: Frontend (Lint + Typecheck + Build + Playwright + Axe WCAG AA)

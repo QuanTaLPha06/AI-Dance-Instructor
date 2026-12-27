@@ -12,6 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+RUN mkdir -p /app/models \
+    && curl -fsSL --retry 3 "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task" -o /app/models/pose_landmarker_lite.task \
+    && test -s /app/models/pose_landmarker_lite.task
+
 COPY . .
 
 ENV PYTHONUNBUFFERED=1 \

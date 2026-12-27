@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.core.config import get_settings
 from app.infra.database import MetadataStore
+from app.infra.secure_routes import get_coordinator
 from app.infra.storage import LocalObjectStorage
 from app.infra.worker_pool import HardenedPipelineCoordinator
 from app.main import app
@@ -19,21 +20,18 @@ from app.pipeline.qwen_pose_corrector import (
 
 
 def _setup_test_app(tmp_path: Path):
-    import app.infra.secure_routes as sr
-
     db = MetadataStore(database_url=f"sqlite:///{tmp_path / 'auth.db'}")
     storage = LocalObjectStorage(base_dir=tmp_path / "vault")
     coord = HardenedPipelineCoordinator(db=db, storage=storage)
-    orig = sr._coordinator
-    sr._coordinator = coord
-    return TestClient(app), db, sr, orig
+    app.dependency_overrides[get_coordinator] = lambda: coord
+    return TestClient(app), db
 
 
 def test_auth_config_and_google_503_when_unset(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
     monkeypatch.delenv("NEXT_PUBLIC_GOOGLE_CLIENT_ID", raising=False)
     get_settings.cache_clear()
-    client, db, sr, orig = _setup_test_app(tmp_path)
+    client, db = _setup_test_app(tmp_path)
     try:
         r_cfg = client.get("/api/v1/auth/config")
         assert r_cfg.status_code == 200
@@ -42,7 +40,7 @@ def test_auth_config_and_google_503_when_unset(tmp_path: Path, monkeypatch):
         r_g = client.post("/api/v1/auth/google", json={"credential": "x" * 30})
         assert r_g.status_code == 503
     finally:
-        sr._coordinator = orig
+        app.dependency_overrides.pop(get_coordinator, None)
         db.close()
         get_settings.cache_clear()
 
@@ -51,7 +49,7 @@ def test_google_login_verifies_token_and_creates_user(tmp_path: Path, monkeypatc
     cid = "12345-test.apps.googleusercontent.com"
     monkeypatch.setenv("GOOGLE_CLIENT_ID", cid)
     get_settings.cache_clear()
-    client, db, sr, orig = _setup_test_app(tmp_path)
+    client, db = _setup_test_app(tmp_path)
     try:
         fake_resp = MagicMock()
         fake_resp.status_code = 200
@@ -80,7 +78,7 @@ def test_google_login_verifies_token_and_creates_user(tmp_path: Path, monkeypatc
             r_bad = client.post("/api/v1/auth/google", json={"credential": "bad-aud-token-abc123456"})
         assert r_bad.status_code == 401
     finally:
-        sr._coordinator = orig
+        app.dependency_overrides.pop(get_coordinator, None)
         db.close()
         get_settings.cache_clear()
 

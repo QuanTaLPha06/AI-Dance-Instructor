@@ -172,7 +172,7 @@ def test_routine_history_endpoint_owner_scoping(tmp_path: Path, monkeypatch):
     from app.core.config import get_settings
 
     get_settings.cache_clear()
-    import app.infra.secure_routes as sr
+    from app.infra.secure_routes import get_coordinator
     from app.infra.storage import LocalObjectStorage
     from app.infra.worker_pool import HardenedPipelineCoordinator
     from app.main import app
@@ -180,8 +180,7 @@ def test_routine_history_endpoint_owner_scoping(tmp_path: Path, monkeypatch):
     db = MetadataStore(database_url=f"sqlite:///{tmp_path / 'api.db'}")
     storage = LocalObjectStorage(base_dir=tmp_path / "vault")
     coord = HardenedPipelineCoordinator(db=db, storage=storage)
-    orig_coord = sr._coordinator
-    sr._coordinator = coord
+    app.dependency_overrides[get_coordinator] = lambda: coord
     try:
         uid = f"usr_{uuid.uuid4().hex[:8]}"
         other_uid = f"usr_{uuid.uuid4().hex[:8]}"
@@ -220,6 +219,6 @@ def test_routine_history_endpoint_owner_scoping(tmp_path: Path, monkeypatch):
         assert r_other.status_code == 200
         assert r_other.json()["take_count"] == 0
     finally:
-        sr._coordinator = orig_coord
+        app.dependency_overrides.pop(get_coordinator, None)
         db.close()
         get_settings.cache_clear()
