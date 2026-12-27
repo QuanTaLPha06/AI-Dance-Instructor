@@ -160,10 +160,12 @@ def test_w1_4_auth_lifecycle_argon2_rotation_and_reuse_detection(tmp_path: Path)
         assert refresh_3 and refresh_3 != refresh_2
 
         # Reusing revoked refresh_2 fails with 401 and revokes refresh_3 too
+        client.cookies.clear()
         client.cookies.set(REFRESH_COOKIE_NAME, refresh_2, path="/api/v1/auth")
         r_reuse = client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_2})
         assert r_reuse.status_code == 401
 
+        client.cookies.clear()
         client.cookies.set(REFRESH_COOKIE_NAME, refresh_3, path="/api/v1/auth")
         r_after_revoke = client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_3})
         assert r_after_revoke.status_code == 401
