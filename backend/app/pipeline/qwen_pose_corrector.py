@@ -793,8 +793,9 @@ class QwenImageToImageEngine:
         """Initializes HuggingFace InferenceClient API."""
         try:
             api_key = self.hf_token if self.hf_token else None
-            self.client = InferenceClient(provider="auto", api_key=api_key)
-            print("[Qwen] Initialized HuggingFace Remote InferenceClient.")
+            provider = (os.getenv("HF_INFERENCE_PROVIDER") or "fal-ai").strip() or "auto"
+            self.client = InferenceClient(provider=provider, api_key=api_key, timeout=35.0)
+            print(f"[Qwen] Initialized HuggingFace Remote InferenceClient (provider={provider}).")
         except Exception as e:
             print(f"[Qwen] Remote InferenceClient initialization failed: {e}")
             self.client = None
@@ -1276,7 +1277,8 @@ def generate_honest_keyframe_fix(
         ),
     ]
 
-    client = InferenceClient(token=token)
+    provider = (os.getenv("HF_INFERENCE_PROVIDER") or "fal-ai").strip() or "auto"
+    client = InferenceClient(provider=provider, api_key=token, timeout=35.0)
     tracker = YoloMediaPipePoseTracker()
     last_reason = "pose_reverification_failed"
     last_verified_angle: Optional[float] = None
