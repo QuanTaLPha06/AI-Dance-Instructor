@@ -86,23 +86,18 @@ function CheckpointDots({ compact }: { compact?: boolean }) {
           className="absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1.5"
           style={{ left: `${cp.xPct}%`, top: `${cp.yPct}%` }}
         >
-          <span className="relative flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-            {cp.pulse && (
-              <span
-                className="animate-ping absolute inline-flex h-full w-full rounded-full opacity-55"
-                style={{ backgroundColor: cp.hex }}
-              />
-            )}
+          <span className="relative flex h-3 w-3 shrink-0 items-center justify-center">
             <span
-              className="relative inline-flex h-3 w-3 rounded-full ring-2 ring-white shadow-[0_0_12px_rgba(0,0,0,0.65)]"
+              className="inline-flex h-2.5 w-2.5 rounded-full ring-[1.5px] ring-white shadow-sm"
               style={{ backgroundColor: cp.hex }}
             />
           </span>
           {!compact && (
-            <span
-              className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-[#0E1013]/88 border text-[9px] font-mono font-medium whitespace-nowrap text-white shadow-md backdrop-blur-xs"
-              style={{ borderColor: cp.hex }}
-            >
+            <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-[#0E1013]/85 text-[9px] font-mono font-medium whitespace-nowrap text-white shadow-sm">
+              <span
+                className="w-1.5 h-1.5 rounded-full mr-1"
+                style={{ backgroundColor: cp.hex }}
+              />
               {cp.label}
             </span>
           )}
@@ -154,12 +149,12 @@ export function ChoreoStagePreview({
         {/* Subtle dark vignette for crisp HUD contrast */}
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0E1013]/75 via-transparent to-[#0E1013]/45" />
 
-        {/* HUD Badges */}
-        <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-          <span className="px-2 py-0.5 rounded bg-[#0E1013]/85 border border-[#22C55E]/60 text-[#86EFAC]">
-            OVERLAP · {Math.round(overlapOpacity * 100)}% Ghost
+        {/* Minimal editorial captions */}
+        <div className="absolute top-3 left-3 flex items-center gap-2 font-mono text-[10px] text-white/95">
+          <span className="px-2 py-0.5 rounded bg-[#0E1013]/70">
+            Overlap · {Math.round(overlapOpacity * 100)}%
           </span>
-          <span className="px-2 py-0.5 rounded bg-[#0E1013]/85 border border-white/15 text-white tabular-nums">
+          <span className="px-2 py-0.5 rounded bg-[#0E1013]/70 tabular-nums">
             Beat {currentBeat} / {totalBeats}
           </span>
         </div>
@@ -179,13 +174,11 @@ export function ChoreoStagePreview({
           className="w-full h-full object-cover object-center"
         />
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0E1013]/70 via-transparent to-[#0E1013]/45" />
-        <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 font-mono text-[10px]">
-          <span className="px-2 py-0.5 rounded bg-[#0E1013]/85 border border-[#22C55E]/60 text-[#86EFAC]">
-            CHOREOGRAPHER
-          </span>
+        <div className="absolute top-2.5 left-2.5 font-mono text-[10px] text-white/95">
+          <span className="px-2 py-0.5 rounded bg-[#0E1013]/70">Choreographer</span>
         </div>
         {!compact && (
-          <div className="absolute bottom-2.5 left-2.5 font-mono text-[10px] px-2 py-0.5 rounded bg-[#0E1013]/85 border border-white/15 text-white tabular-nums">
+          <div className="absolute bottom-2.5 left-2.5 font-mono text-[10px] px-2 py-0.5 rounded bg-[#0E1013]/70 text-white/90 tabular-nums">
             Beat {currentBeat} / {totalBeats}
           </div>
         )}
@@ -199,10 +192,8 @@ export function ChoreoStagePreview({
           className="w-full h-full object-cover object-center"
         />
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0E1013]/70 via-transparent to-[#0E1013]/45" />
-        <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 font-mono text-[10px]">
-          <span className="px-2 py-0.5 rounded bg-[#0E1013]/85 border border-[#EF4444]/60 text-[#FCA5A5]">
-            YOUR TAKE · TAKE #3
-          </span>
+        <div className="absolute top-2.5 left-2.5 font-mono text-[10px] text-white/95">
+          <span className="px-2 py-0.5 rounded bg-[#0E1013]/70">Your take</span>
         </div>
         {showCheckpoints && <CheckpointDots compact={compact} />}
       </div>

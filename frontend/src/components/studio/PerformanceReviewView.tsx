@@ -271,16 +271,10 @@ export function PerformanceReviewView({
     <div className="space-y-5 animate-stage-in">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-[11px] text-[#5A5E66]">{payload?.job_id}</span>
-            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#141619] text-white text-[10px] font-mono font-medium">
-              Take #{takeNumber}
-            </span>
-            {isDemoSession && (
-              <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#F7EBE7] text-[#B85038] text-[10px] font-mono font-medium uppercase tracking-wide">
-                Live 30s Demo
-              </span>
-            )}
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#5A5E66]">
+            <span>{payload?.job_id}</span>
+            <span>·</span>
+            <span>Take #{takeNumber}</span>
           </div>
           <h1 className="text-2xl font-semibold tracking-[-0.025em] text-[#141619] mt-0.5">
             {isDemoSession ? songName : payload?.song_name || "Performance Review"}
@@ -367,9 +361,9 @@ export function PerformanceReviewView({
                   : payload?.song_name || comp?.overall_performance.reference_profile_id || "Comparison Take"}
               </span>
               {mirrorDetected && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#2B2214] text-[#F5C16C] text-[10px] font-mono border border-[#6E5322]/60 shrink-0">
+                <span className="inline-flex items-center gap-1 text-[#9CA3AF] text-[10px] font-mono shrink-0">
                   <FlipHorizontal className="w-3 h-3" />
-                  Mirror Auto-Aligned
+                  Mirrored
                 </span>
               )}
             </div>

@@ -125,13 +125,9 @@ export function OverviewView({
               {activeCount}
             </p>
             <p className="text-[11px] text-[#5A5E66] mt-1">
-              {activeCount > 0 ? "Jobs running on Celery workers" : "Workers idle & ready"}
+              {activeCount > 0 ? "Processing active analyses" : "Ready for uploads"}
             </p>
           </div>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#E6F1F0] text-[#2D6A68] font-mono text-[10px]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#2D6A68]" />
-            Online
-          </span>
         </div>
       </section>
 

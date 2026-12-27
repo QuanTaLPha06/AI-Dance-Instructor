@@ -129,11 +129,11 @@ export function ReferenceLibraryView({
                   )}
                   <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0E1013]/90 via-[#0E1013]/25 to-[#0E1013]/65" />
 
-                  <div className="relative z-10 flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#0E1013]/85 border border-white/15 text-[#86EFAC] text-[10px] font-mono uppercase tracking-wider">
+                  <div className="relative z-10 flex items-center justify-between gap-2 text-[10px] font-mono">
+                    <span className="px-2 py-0.5 rounded bg-[#0E1013]/70 text-white/95 uppercase tracking-wider">
                       {ref.genre.replaceAll("_", " ")}
                     </span>
-                    <span className="font-mono text-[11px] tabular-nums text-white bg-[#0E1013]/85 border border-white/15 px-2 py-0.5 rounded">
+                    <span className="tabular-nums text-white/95 bg-[#0E1013]/70 px-2 py-0.5 rounded">
                       {ref.tempo_bpm ? `${Math.round(ref.tempo_bpm)} BPM` : `${ref.duration_sec.toFixed(1)}s`}
                     </span>
                   </div>

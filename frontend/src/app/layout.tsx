@@ -20,8 +20,12 @@ export const metadata: Metadata = {
   description:
     "Upload any choreographer clip and your own take. Get Side-by-Side and Overlap videos with 4-color checkpoints, Qwen AI pose corrections, and song-by-song progress memory.",
   icons: {
-    icon: "/brand/aidance-logo.png",
-    apple: "/brand/aidance-logo.png",
+    icon: [
+      { url: "/favicon.ico?v=2", sizes: "any" },
+      { url: "/brand/aidance-logo.png?v=2", type: "image/png", sizes: "512x512" },
+    ],
+    shortcut: "/favicon.ico?v=2",
+    apple: "/apple-icon.png?v=2",
   },
   openGraph: {
     title: "AiDance Studio — Universal 30s Choreography Coach",

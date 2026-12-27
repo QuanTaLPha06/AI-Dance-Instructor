@@ -151,23 +151,17 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
         className="lg:col-span-7 bg-[#0E1013] text-[#F3F4F6] flex flex-col justify-between p-6 sm:p-10 lg:p-12 border-b lg:border-b-0 lg:border-r border-[#262A31]"
       >
         <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-3">
             <img
               src="/brand/aidance-logo.png"
               alt="AiDance Studio logo"
-              className="h-9 w-9 rounded-lg object-cover ring-1 ring-white/15 shrink-0"
+              className="h-9 w-9 rounded-lg object-cover shrink-0"
             />
             <div>
               <p className="text-sm font-semibold tracking-tight text-white">AiDance Studio</p>
-              <p className="font-mono text-[10px] uppercase tracking-widest text-[#9CA3AF]">
-                30s Choreography Coach
-              </p>
+              <p className="text-[11px] text-[#9CA3AF]">Choreography coaching</p>
             </div>
           </div>
-          <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[#262A31] bg-[#171A1F] font-mono text-[10px] text-[#9CA3AF]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
-            4-Color Checkpoints · Qwen Fix
-          </span>
         </div>
 
         <div className="my-8 lg:my-6 space-y-6">
@@ -176,29 +170,25 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
               Master any 30-second choreography, beat by beat.
             </h1>
             <p className="text-sm sm:text-[15px] text-[#9CA3AF] leading-relaxed">
-              Upload any choreographer clip and your own take. Get Side-by-Side and Overlap videos
-              with Red/Orange/Yellow/Green checkpoints, Qwen AI pose corrections, and song-by-song
-              progress memory.
+              Upload any choreographer clip and your own take. Compare frame-by-frame side by side
+              or overlapped, inspect joint-angle differences, and track progress take by take.
             </p>
           </div>
 
           {/* Live real-frame choreography stage */}
           <div className="rounded-xl border border-[#262A31] overflow-hidden bg-[#0E1013] shadow-[0_24px_60px_rgba(0,0,0,0.45)]">
-            <div className="px-3.5 py-2 border-b border-[#262A31] bg-[#171A1F] flex items-center justify-between text-[10px] font-mono text-[#9CA3AF]">
-              <span className="truncate">Midnight Pulse — 30s Hip-Hop Chorus · Take #3</span>
-              <div className="flex items-center gap-2.5 shrink-0">
-                <span className="text-[#22C55E]">● &lt;8°</span>
-                <span className="text-[#EAB308]">● 8-15°</span>
-                <span className="text-[#F97316]">● 15-25°</span>
-                <span className="text-[#EF4444]">● &gt;25°</span>
-              </div>
+            <div className="px-4 py-2.5 border-b border-[#262A31] bg-[#171A1F] flex items-center justify-between text-[11px] text-[#9CA3AF]">
+              <span className="truncate font-medium text-[#E5E7EB]">
+                Midnight Pulse — 30s Hip-Hop Chorus
+              </span>
+              <span className="font-mono text-[10px] shrink-0">Take 3 of 3</span>
             </div>
             <div className="aspect-[16/9] max-h-[340px] w-full">
               <ChoreoStagePreview mode="side_by_side" showCheckpoints compact />
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-4 pt-1">
             <button
               type="button"
               onClick={onEnterDemo}
@@ -207,22 +197,22 @@ export function AuthPanel({ onAuthenticated, onEnterDemo }: AuthPanelProps) {
               <Play className="w-4 h-4 fill-current" />
               Explore Live 30s Demo
             </button>
-            <span className="text-xs text-[#9CA3AF]">No account required · Side-by-Side, Overlap &amp; Qwen Fix</span>
+            <span className="text-xs text-[#9CA3AF]">No account required</span>
           </div>
         </div>
 
-        <dl className="grid grid-cols-3 gap-4 pt-6 border-t border-[#262A31] max-w-lg">
+        <dl className="grid grid-cols-3 gap-6 pt-6 border-t border-[#262A31] max-w-lg">
           <div>
-            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Checkpoints</dt>
-            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">4-Color HUD</dd>
+            <dt className="text-[11px] text-[#9CA3AF]">Comparison</dt>
+            <dd className="text-sm font-medium text-white mt-0.5">Side-by-side &amp; overlap</dd>
           </div>
           <div>
-            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Visual Fix</dt>
-            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">Qwen Edit</dd>
+            <dt className="text-[11px] text-[#9CA3AF]">Feedback</dt>
+            <dd className="text-sm font-medium text-white mt-0.5">Beat-synced pose fixes</dd>
           </div>
           <div>
-            <dt className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">Progress</dt>
-            <dd className="font-mono text-sm font-semibold text-white mt-0.5 tabular-nums">Song Memory</dd>
+            <dt className="text-[11px] text-[#9CA3AF]">Memory</dt>
+            <dd className="text-sm font-medium text-white mt-0.5">Take-by-take progress</dd>
           </div>
         </dl>
       </section>
